@@ -1,0 +1,81 @@
+import type {
+  ApiErrorBody,
+  HealthResponse,
+  SystemInfoResponse,
+  TestConnectionResponse,
+} from "@/types/api";
+
+const API_BASE_URL = (
+  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://127.0.0.1:8000"
+).replace(/\/$/, "");
+
+export class ApiClientError extends Error {
+  status: number;
+  code: string;
+  requestId?: string;
+
+  constructor(message: string, status: number, code = "API_ERROR", requestId?: string) {
+    super(message);
+    this.name = "ApiClientError";
+    this.status = status;
+    this.code = code;
+    this.requestId = requestId;
+  }
+}
+
+export function getApiBaseUrl(): string {
+  return API_BASE_URL;
+}
+
+async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const url = `${API_BASE_URL}${path}`;
+
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      ...init,
+      headers: {
+        Accept: "application/json",
+        ...init?.headers,
+      },
+      cache: "no-store",
+    });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : "Network error";
+    throw new ApiClientError(
+      `Unable to reach backend at ${API_BASE_URL} (${reason}). Confirm the FastAPI server is running.`,
+      0,
+      "NETWORK_ERROR"
+    );
+  }
+
+  if (!response.ok) {
+    let body: ApiErrorBody | null = null;
+    try {
+      body = (await response.json()) as ApiErrorBody;
+    } catch {
+      body = null;
+    }
+
+    throw new ApiClientError(
+      body?.error?.message ?? `Backend returned HTTP ${response.status}`,
+      response.status,
+      body?.error?.code ?? `HTTP_${response.status}`,
+      body?.request_id
+    );
+  }
+
+  return (await response.json()) as T;
+}
+
+export function fetchHealth(): Promise<HealthResponse> {
+  return apiFetch<HealthResponse>("/api/v1/health");
+}
+
+export function fetchTestConnection(): Promise<TestConnectionResponse> {
+  return apiFetch<TestConnectionResponse>("/api/v1/system/test-connection");
+}
+
+export function fetchSystemInfo(): Promise<SystemInfoResponse> {
+  return apiFetch<SystemInfoResponse>("/api/v1/system/info");
+}
