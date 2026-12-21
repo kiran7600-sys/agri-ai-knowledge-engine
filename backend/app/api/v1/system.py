@@ -1,11 +1,13 @@
 from fastapi import APIRouter, Depends
 
 from app.core.config import Settings, get_settings
+from app.schemas.reviews import DashboardMetricsResponse
 from app.schemas.system import (
     IntegrationCheckResponse,
     SystemInfoResponse,
     TestConnectionResponse,
 )
+from app.services.review_service import get_dashboard_metrics
 from app.services.system_service import (
     build_test_connection_response,
     get_system_info,
@@ -47,3 +49,15 @@ async def check_integrations(
 ) -> IntegrationCheckResponse:
     """Actively probe configured Supabase PostgreSQL and Storage connections."""
     return await run_live_integration_checks(settings)
+
+
+@router.get(
+    "/metrics",
+    response_model=DashboardMetricsResponse,
+    summary="Real operational counts from Supabase PostgreSQL",
+)
+def dashboard_metrics(
+    settings: Settings = Depends(get_settings),
+) -> DashboardMetricsResponse:
+    """Return live database counts for documents, jobs, knowledge records, and reviews."""
+    return get_dashboard_metrics(settings)

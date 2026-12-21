@@ -5,7 +5,16 @@ from fastapi import APIRouter, Depends, Query
 from app.core.config import Settings, get_settings
 from app.models.processing import RecordType, ReviewStatus
 from app.schemas.processing import KnowledgeRecordListResponse, KnowledgeRecordResponse
+from app.schemas.reviews import (
+    KnowledgeReviewActionResponse,
+    KnowledgeReviewHistoryResponse,
+    KnowledgeReviewRequest,
+)
 from app.services.knowledge_service import get_knowledge_record, list_knowledge_records
+from app.services.review_service import (
+    get_knowledge_review_history,
+    submit_knowledge_review,
+)
 
 router = APIRouter(prefix="/knowledge", tags=["Knowledge Library"])
 
@@ -45,3 +54,28 @@ def get_knowledge(
     settings: Settings = Depends(get_settings),
 ) -> KnowledgeRecordResponse:
     return get_knowledge_record(settings, record_id)
+
+
+@router.post(
+    "/{record_id}/review",
+    response_model=KnowledgeReviewActionResponse,
+    summary="Approve, edit, reject, or flag a knowledge record with audit trail",
+)
+def review_knowledge(
+    record_id: UUID,
+    payload: KnowledgeReviewRequest,
+    settings: Settings = Depends(get_settings),
+) -> KnowledgeReviewActionResponse:
+    return submit_knowledge_review(settings, record_id, payload)
+
+
+@router.get(
+    "/{record_id}/reviews",
+    response_model=KnowledgeReviewHistoryResponse,
+    summary="List human review audit history for a knowledge record",
+)
+def knowledge_review_history(
+    record_id: UUID,
+    settings: Settings = Depends(get_settings),
+) -> KnowledgeReviewHistoryResponse:
+    return get_knowledge_review_history(settings, record_id)

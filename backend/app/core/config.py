@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     # Application
     app_name: str = "Agri AI Knowledge Engine API"
     app_env: str = "development"
-    app_version: str = "0.3.0"
+    app_version: str = "0.4.0"
     debug: bool = False
     log_level: str = "INFO"
     api_v1_prefix: str = "/api/v1"

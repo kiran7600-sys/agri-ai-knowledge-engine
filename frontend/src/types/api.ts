@@ -225,3 +225,60 @@ export const REVIEW_STATUS_LABELS: Record<ReviewStatus, string> = {
   rejected: "Rejected",
   needs_edit: "Needs Edit",
 };
+
+export type ReviewDecision = "approved" | "rejected" | "needs_edit" | "edited";
+
+export interface KnowledgeReview {
+  id: string;
+  knowledge_record_id: string;
+  reviewer_id: string | null;
+  decision: ReviewDecision;
+  previous_content: string | null;
+  updated_content: string | null;
+  comments: string | null;
+  reviewed_at: string;
+}
+
+export interface KnowledgeReviewRequest {
+  decision: ReviewDecision;
+  updated_title?: string | null;
+  updated_content?: string;
+  comments?: string | null;
+  reviewer_id?: string | null;
+}
+
+export interface KnowledgeReviewActionResponse {
+  record: KnowledgeRecord;
+  review: KnowledgeReview;
+}
+
+export interface KnowledgeReviewHistoryResponse {
+  knowledge_record_id: string;
+  items: KnowledgeReview[];
+  total: number;
+}
+
+export interface DashboardMetrics {
+  source_documents_total: number;
+  documents_uploaded: number;
+  documents_processing: number;
+  documents_processed: number;
+  documents_failed: number;
+  jobs_queued: number;
+  jobs_running: number;
+  jobs_completed: number;
+  jobs_failed: number;
+  knowledge_total: number;
+  knowledge_pending: number;
+  knowledge_approved: number;
+  knowledge_rejected: number;
+  knowledge_needs_edit: number;
+  reviews_total: number;
+}
+
+export const REVIEW_DECISION_LABELS: Record<ReviewDecision, string> = {
+  approved: "Approved",
+  rejected: "Rejected",
+  needs_edit: "Needs Edit",
+  edited: "Content Edited",
+};

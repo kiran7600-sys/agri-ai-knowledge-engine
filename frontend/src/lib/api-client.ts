@@ -1,8 +1,12 @@
 import type {
   ApiErrorBody,
+  DashboardMetrics,
   HealthResponse,
   IntegrationCheckResponse,
   KnowledgeRecordListResponse,
+  KnowledgeReviewActionResponse,
+  KnowledgeReviewHistoryResponse,
+  KnowledgeReviewRequest,
   ProcessingJob,
   ProcessingJobDetail,
   ProcessingJobListResponse,
@@ -195,4 +199,25 @@ export function fetchKnowledgeRecords(
   if (params.offset !== undefined) query.set("offset", String(params.offset));
   const qs = query.toString();
   return apiFetch<KnowledgeRecordListResponse>(`/api/v1/knowledge${qs ? `?${qs}` : ""}`);
+}
+
+export function submitKnowledgeReview(
+  recordId: string,
+  payload: KnowledgeReviewRequest
+): Promise<KnowledgeReviewActionResponse> {
+  return apiFetch<KnowledgeReviewActionResponse>(`/api/v1/knowledge/${recordId}/review`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchKnowledgeReviewHistory(
+  recordId: string
+): Promise<KnowledgeReviewHistoryResponse> {
+  return apiFetch<KnowledgeReviewHistoryResponse>(`/api/v1/knowledge/${recordId}/reviews`);
+}
+
+export function fetchDashboardMetrics(): Promise<DashboardMetrics> {
+  return apiFetch<DashboardMetrics>("/api/v1/system/metrics");
 }

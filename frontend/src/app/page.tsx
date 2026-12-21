@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { ArrowRight } from "lucide-react";
 import { BackendStatusCard } from "@/components/system/BackendStatusCard";
+import { DashboardMetricsStrip } from "@/components/system/DashboardMetricsStrip";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { NAVIGATION_ITEMS } from "@/config/navigation";
 
@@ -20,9 +21,11 @@ export default function DashboardPage() {
               agricultural books, research papers, technical publications, tables, and diagrams.
             </p>
           </div>
-          <StatusBadge label="Step 1 · Skeleton Ready" tone="brand" />
+          <StatusBadge label="Step 4 · Review Ready" tone="brand" />
         </div>
       </section>
+
+      <DashboardMetricsStrip />
 
       <BackendStatusCard />
 
@@ -32,7 +35,7 @@ export default function DashboardPage() {
             System Modules
           </h2>
           <span className="text-xs text-slate-500">
-            No sample data loaded — modules are ready for phased build-out
+            Live counts loaded directly from Supabase PostgreSQL
           </span>
         </div>
 
