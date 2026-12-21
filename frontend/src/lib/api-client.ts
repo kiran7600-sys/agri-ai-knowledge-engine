@@ -1,6 +1,15 @@
 import type {
   ApiErrorBody,
   HealthResponse,
+  IntegrationCheckResponse,
+  KnowledgeRecordListResponse,
+  ProcessingJob,
+  ProcessingJobDetail,
+  ProcessingJobListResponse,
+  SignedDownloadUrlResponse,
+  SourceDocument,
+  SourceDocumentListResponse,
+  SourceDocumentUpdatePayload,
   SystemInfoResponse,
   TestConnectionResponse,
 } from "@/types/api";
@@ -13,13 +22,21 @@ export class ApiClientError extends Error {
   status: number;
   code: string;
   requestId?: string;
+  details?: unknown;
 
-  constructor(message: string, status: number, code = "API_ERROR", requestId?: string) {
+  constructor(
+    message: string,
+    status: number,
+    code = "API_ERROR",
+    requestId?: string,
+    details?: unknown
+  ) {
     super(message);
     this.name = "ApiClientError";
     this.status = status;
     this.code = code;
     this.requestId = requestId;
+    this.details = details;
   }
 }
 
@@ -61,7 +78,8 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
       body?.error?.message ?? `Backend returned HTTP ${response.status}`,
       response.status,
       body?.error?.code ?? `HTTP_${response.status}`,
-      body?.request_id
+      body?.request_id,
+      body?.error?.details
     );
   }
 
@@ -78,4 +96,103 @@ export function fetchTestConnection(): Promise<TestConnectionResponse> {
 
 export function fetchSystemInfo(): Promise<SystemInfoResponse> {
   return apiFetch<SystemInfoResponse>("/api/v1/system/info");
+}
+
+export function checkSystemIntegrations(): Promise<IntegrationCheckResponse> {
+  return apiFetch<IntegrationCheckResponse>("/api/v1/system/integrations/check");
+}
+
+export function uploadSourceDocument(formData: FormData): Promise<SourceDocument> {
+  return apiFetch<SourceDocument>("/api/v1/documents/upload", {
+    method: "POST",
+    body: formData,
+  });
+}
+
+export interface ListDocumentsParams {
+  search?: string;
+  documentType?: string;
+  status?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export function fetchSourceDocuments(
+  params: ListDocumentsParams = {}
+): Promise<SourceDocumentListResponse> {
+  const query = new URLSearchParams();
+  if (params.search?.trim()) query.set("search", params.search.trim());
+  if (params.documentType) query.set("document_type", params.documentType);
+  if (params.status) query.set("status", params.status);
+  if (params.limit !== undefined) query.set("limit", String(params.limit));
+  if (params.offset !== undefined) query.set("offset", String(params.offset));
+  const qs = query.toString();
+  return apiFetch<SourceDocumentListResponse>(`/api/v1/documents${qs ? `?${qs}` : ""}`);
+}
+
+export function updateSourceDocument(
+  documentId: string,
+  payload: SourceDocumentUpdatePayload
+): Promise<SourceDocument> {
+  return apiFetch<SourceDocument>(`/api/v1/documents/${documentId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchDocumentDownloadUrl(
+  documentId: string
+): Promise<SignedDownloadUrlResponse> {
+  return apiFetch<SignedDownloadUrlResponse>(`/api/v1/documents/${documentId}/download-url`);
+}
+
+export function triggerDocumentProcessing(documentId: string): Promise<ProcessingJob> {
+  return apiFetch<ProcessingJob>(`/api/v1/documents/${documentId}/process`, {
+    method: "POST",
+  });
+}
+
+export function fetchProcessingJobs(
+  params: { status?: string; limit?: number; offset?: number } = {}
+): Promise<ProcessingJobListResponse> {
+  const query = new URLSearchParams();
+  if (params.status) query.set("status", params.status);
+  if (params.limit !== undefined) query.set("limit", String(params.limit));
+  if (params.offset !== undefined) query.set("offset", String(params.offset));
+  const qs = query.toString();
+  return apiFetch<ProcessingJobListResponse>(`/api/v1/jobs${qs ? `?${qs}` : ""}`);
+}
+
+export function fetchProcessingJobDetail(jobId: string): Promise<ProcessingJobDetail> {
+  return apiFetch<ProcessingJobDetail>(`/api/v1/jobs/${jobId}`);
+}
+
+export function retryProcessingJob(jobId: string): Promise<ProcessingJob> {
+  return apiFetch<ProcessingJob>(`/api/v1/jobs/${jobId}/retry`, {
+    method: "POST",
+  });
+}
+
+export interface ListKnowledgeParams {
+  search?: string;
+  recordType?: string;
+  reviewStatus?: string;
+  sourceDocumentId?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export function fetchKnowledgeRecords(
+  params: ListKnowledgeParams = {}
+): Promise<KnowledgeRecordListResponse> {
+  const query = new URLSearchParams();
+  if (params.search?.trim()) query.set("search", params.search.trim());
+  if (params.recordType) query.set("record_type", params.recordType);
+  if (params.reviewStatus) query.set("review_status", params.reviewStatus);
+  if (params.sourceDocumentId) query.set("source_document_id", params.sourceDocumentId);
+  if (params.limit !== undefined) query.set("limit", String(params.limit));
+  if (params.offset !== undefined) query.set("offset", String(params.offset));
+  const qs = query.toString();
+  return apiFetch<KnowledgeRecordListResponse>(`/api/v1/knowledge${qs ? `?${qs}` : ""}`);
 }

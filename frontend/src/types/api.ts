@@ -1,8 +1,31 @@
+export type DocumentType =
+  | "book"
+  | "research_paper"
+  | "technical_publication"
+  | "article"
+  | "manual"
+  | "report"
+  | "dataset"
+  | "image_diagram"
+  | "other";
+
+export type DocumentStatus =
+  | "uploaded"
+  | "queued"
+  | "processing"
+  | "processed"
+  | "failed"
+  | "archived";
+
 export interface IntegrationStatus {
   database_configured: boolean;
   storage_configured: boolean;
   ai_provider_configured: boolean;
   docling_pipeline_enabled: boolean;
+  supabase_project_ref: string | null;
+  storage_bucket: string;
+  max_upload_size_mb: number;
+  allowed_upload_extensions: string[];
 }
 
 export interface HealthResponse {
@@ -31,6 +54,66 @@ export interface TestConnectionResponse {
   integrations: IntegrationStatus;
 }
 
+export interface LiveCheckResult {
+  configured: boolean;
+  connected: boolean;
+  message: string;
+}
+
+export interface IntegrationCheckResponse {
+  checked_at: string;
+  database: LiveCheckResult;
+  storage: LiveCheckResult;
+}
+
+export interface SourceDocument {
+  id: string;
+  title: string;
+  author: string | null;
+  publisher: string | null;
+  publication_year: number | null;
+  edition: string | null;
+  document_type: DocumentType;
+  language: string;
+  description: string | null;
+  file_name: string;
+  mime_type: string;
+  file_size_bytes: number;
+  sha256_hash: string;
+  storage_bucket: string;
+  storage_path: string;
+  page_count: number | null;
+  status: DocumentStatus;
+  metadata_json: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SourceDocumentListResponse {
+  items: SourceDocument[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface SourceDocumentUpdatePayload {
+  title?: string;
+  author?: string | null;
+  publisher?: string | null;
+  publication_year?: number | null;
+  edition?: string | null;
+  document_type?: DocumentType;
+  language?: string;
+  description?: string | null;
+}
+
+export interface SignedDownloadUrlResponse {
+  document_id: string;
+  file_name: string;
+  download_url: string;
+  expires_in_seconds: number;
+}
+
 export interface ApiErrorBody {
   error?: {
     code?: string;
@@ -39,3 +122,106 @@ export interface ApiErrorBody {
   };
   request_id?: string;
 }
+
+export const DOCUMENT_TYPE_LABELS: Record<DocumentType, string> = {
+  book: "Book",
+  research_paper: "Research Paper",
+  technical_publication: "Technical Publication",
+  article: "Article",
+  manual: "Manual / Guide",
+  report: "Report",
+  dataset: "Dataset / Table",
+  image_diagram: "Image / Diagram",
+  other: "Other",
+};
+
+export type JobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
+export type LogLevel = "DEBUG" | "INFO" | "WARNING" | "ERROR";
+export type RecordType = "chunk" | "table" | "figure_caption" | "fact";
+export type ReviewStatus = "pending" | "approved" | "rejected" | "needs_edit";
+
+export interface ProcessingJob {
+  id: string;
+  source_document_id: string;
+  job_status: JobStatus;
+  current_stage: string;
+  attempt_count: number;
+  progress_percent: number;
+  pipeline_version: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+  source_title: string | null;
+  source_file_name: string | null;
+  source_document_type: string | null;
+}
+
+export interface ProcessingJobLog {
+  id: number;
+  processing_job_id: string;
+  stage: string;
+  level: LogLevel;
+  message: string;
+  details_json: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface ProcessingJobDetail extends ProcessingJob {
+  logs: ProcessingJobLog[];
+}
+
+export interface ProcessingJobListResponse {
+  items: ProcessingJob[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface KnowledgeRecord {
+  id: string;
+  source_document_id: string;
+  processing_job_id: string | null;
+  record_type: RecordType;
+  title: string | null;
+  content: string;
+  structured_json: {
+    headers?: string[];
+    rows?: string[][];
+    row_count?: number;
+  } | null;
+  page_start: number | null;
+  page_end: number | null;
+  section_heading: string | null;
+  bounding_box_json: Record<string, unknown> | null;
+  review_status: ReviewStatus;
+  version: number;
+  created_at: string;
+  updated_at: string;
+  source_title: string | null;
+  source_file_name: string | null;
+  source_document_type: string | null;
+}
+
+export interface KnowledgeRecordListResponse {
+  items: KnowledgeRecord[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export const RECORD_TYPE_LABELS: Record<RecordType, string> = {
+  chunk: "Text Chunk",
+  table: "Table",
+  figure_caption: "Figure Caption",
+  fact: "Fact",
+};
+
+export const REVIEW_STATUS_LABELS: Record<ReviewStatus, string> = {
+  pending: "Pending Review",
+  approved: "Approved",
+  rejected: "Rejected",
+  needs_edit: "Needs Edit",
+};

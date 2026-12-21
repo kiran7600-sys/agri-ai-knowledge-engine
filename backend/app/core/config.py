@@ -1,5 +1,6 @@
 from functools import lru_cache
 from typing import List
+from urllib.parse import urlparse
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -17,7 +18,7 @@ class Settings(BaseSettings):
     # Application
     app_name: str = "Agri AI Knowledge Engine API"
     app_env: str = "development"
-    app_version: str = "0.1.0"
+    app_version: str = "0.3.0"
     debug: bool = False
     log_level: str = "INFO"
     api_v1_prefix: str = "/api/v1"
@@ -27,12 +28,18 @@ class Settings(BaseSettings):
     port: int = 8000
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
 
-    # Future integrations (optional in Step 1; never returned in API responses)
+    # Supabase PostgreSQL & Storage (secret values are never returned in API responses)
     supabase_url: str = ""
+    supabase_publishable_key: str = ""
     supabase_service_role_key: str = ""
     supabase_storage_bucket: str = "agri-source-documents"
     database_url: str = ""
 
+    # Upload policy
+    max_upload_size_mb: int = 50
+    allowed_upload_extensions: str = ".pdf,.docx,.xlsx,.txt,.md,.csv,.png,.jpg,.jpeg,.webp"
+
+    # Future AI / embedding integrations
     ai_provider: str = ""
     ai_api_key: str = ""
     ai_model: str = ""
@@ -48,8 +55,35 @@ class Settings(BaseSettings):
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
 
     @property
+    def allowed_extensions_set(self) -> set[str]:
+        return {
+            ext.strip().lower() if ext.strip().startswith(".") else f".{ext.strip().lower()}"
+            for ext in self.allowed_upload_extensions.split(",")
+            if ext.strip()
+        }
+
+    @property
+    def max_upload_size_bytes(self) -> int:
+        return self.max_upload_size_mb * 1024 * 1024
+
+    @property
+    def supabase_project_ref(self) -> str | None:
+        raw = self.supabase_url.strip()
+        if not raw:
+            return None
+        host = urlparse(raw).hostname or ""
+        if host.endswith(".supabase.co"):
+            return host.split(".")[0]
+        return None
+
+    @property
     def is_database_configured(self) -> bool:
-        return bool(self.database_url.strip() or self.supabase_url.strip())
+        db_url = self.database_url.strip()
+        if not db_url:
+            return False
+        if "[YOUR-DATABASE-PASSWORD]" in db_url:
+            return False
+        return True
 
     @property
     def is_storage_configured(self) -> bool:

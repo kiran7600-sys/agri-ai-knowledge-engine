@@ -1,15 +1,21 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { AlertCircle, ShieldCheck } from "lucide-react";
-import { fetchSystemInfo, getApiBaseUrl } from "@/lib/api-client";
-import type { SystemInfoResponse } from "@/types/api";
+import { AlertCircle, CheckCircle2, RefreshCw, ShieldCheck } from "lucide-react";
+import {
+  checkSystemIntegrations,
+  fetchSystemInfo,
+  getApiBaseUrl,
+} from "@/lib/api-client";
+import type { IntegrationCheckResponse, SystemInfoResponse } from "@/types/api";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 
 export default function SettingsPage() {
   const [info, setInfo] = useState<SystemInfoResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [checking, setChecking] = useState(false);
+  const [liveCheck, setLiveCheck] = useState<IntegrationCheckResponse | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -35,6 +41,19 @@ export default function SettingsPage() {
     };
   }, []);
 
+  async function runLiveCheck() {
+    setChecking(true);
+    setError(null);
+    try {
+      const result = await checkSystemIntegrations();
+      setLiveCheck(result);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Live integration check failed.");
+    } finally {
+      setChecking(false);
+    }
+  }
+
   return (
     <div className="space-y-6">
       <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
@@ -59,7 +78,18 @@ export default function SettingsPage() {
       </section>
 
       <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
-        <h2 className="text-base font-semibold text-slate-900">Backend Integration Status</h2>
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <h2 className="text-base font-semibold text-slate-900">Backend Integration Status</h2>
+          <button
+            type="button"
+            onClick={() => void runLiveCheck()}
+            disabled={checking}
+            className="inline-flex items-center justify-center gap-2 rounded-lg bg-orange-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-orange-700 disabled:opacity-60"
+          >
+            <RefreshCw className={`h-4 w-4 ${checking ? "animate-spin" : ""}`} aria-hidden="true" />
+            {checking ? "Checking..." : "Check Live Connections"}
+          </button>
+        </div>
 
         {loading ? (
           <p className="mt-4 text-sm text-slate-500">Loading status from backend...</p>
@@ -72,12 +102,28 @@ export default function SettingsPage() {
           </div>
         ) : null}
 
+        {liveCheck ? (
+          <div className="mt-4 grid gap-3 sm:grid-cols-2">
+            <LiveCheckCard title="PostgreSQL / pgvector" result={liveCheck.database} />
+            <LiveCheckCard title="Supabase Storage" result={liveCheck.storage} />
+          </div>
+        ) : null}
+
         {info ? (
-          <dl className="mt-4 divide-y divide-slate-100 text-sm">
+          <dl className="mt-5 divide-y divide-slate-100 text-sm">
             <SettingRow label="Service Name" value={info.service} />
             <SettingRow label="Version" value={`v${info.version}`} />
             <SettingRow label="Environment" value={info.environment} />
             <SettingRow label="API Prefix" value={info.api_prefix} />
+            <SettingRow
+              label="Supabase Project Ref"
+              value={info.integrations.supabase_project_ref ?? "Not set"}
+            />
+            <SettingRow label="Storage Bucket" value={info.integrations.storage_bucket} />
+            <SettingRow
+              label="Max Upload Size"
+              value={`${info.integrations.max_upload_size_mb} MB`}
+            />
             <SettingStatusRow
               label="Supabase PostgreSQL / pgvector"
               configured={info.integrations.database_configured}
@@ -97,6 +143,35 @@ export default function SettingsPage() {
           </dl>
         ) : null}
       </section>
+    </div>
+  );
+}
+
+function LiveCheckCard({
+  title,
+  result,
+}: {
+  title: string;
+  result: { configured: boolean; connected: boolean; message: string };
+}) {
+  const ok = result.connected;
+  return (
+    <div
+      className={`flex items-start gap-2.5 rounded-lg border px-4 py-3 text-xs ${
+        ok
+          ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+          : "border-amber-200 bg-amber-50 text-amber-900"
+      }`}
+    >
+      {ok ? (
+        <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
+      ) : (
+        <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" aria-hidden="true" />
+      )}
+      <div>
+        <p className="font-semibold">{title}</p>
+        <p className="mt-0.5">{result.message}</p>
+      </div>
     </div>
   );
 }

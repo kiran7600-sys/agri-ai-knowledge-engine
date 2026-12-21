@@ -17,6 +17,10 @@ class IntegrationStatus(BaseModel):
     storage_configured: bool
     ai_provider_configured: bool
     docling_pipeline_enabled: bool
+    supabase_project_ref: str | None = None
+    storage_bucket: str
+    max_upload_size_mb: int
+    allowed_upload_extensions: list[str]
 
 
 class SystemInfoResponse(BaseModel):
@@ -35,3 +39,15 @@ class TestConnectionResponse(BaseModel):
     environment: str
     timestamp: datetime
     integrations: IntegrationStatus
+
+
+class LiveCheckResult(BaseModel):
+    configured: bool
+    connected: bool
+    message: str
+
+
+class IntegrationCheckResponse(BaseModel):
+    checked_at: datetime
+    database: LiveCheckResult
+    storage: LiveCheckResult
