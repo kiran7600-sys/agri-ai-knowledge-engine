@@ -4,6 +4,7 @@ import csv
 import importlib.util
 import logging
 from pathlib import Path
+import re
 from typing import Any
 
 from app.pipeline.types import PageSummary, ParsedDocument, ParsedElement
@@ -12,6 +13,7 @@ logger = logging.getLogger(__name__)
 
 PIPELINE_VERSION = "docling-v1"
 _PLAIN_TEXT_EXTENSIONS = {".txt", ".md"}
+_NUMBERED_HEADING_RE = re.compile(r"^\d+(?:\.\d+)*\.?\s+[A-Z][^\n]{2,110}$")
 
 
 def is_docling_available() -> bool:
@@ -77,8 +79,14 @@ def _parse_plain_text(file_path: Path) -> ParsedDocument:
         cleaned = block.strip()
         if not cleaned:
             continue
-        if file_path.suffix.lower() == ".md" and cleaned.startswith("#"):
-            heading = cleaned.lstrip("#").strip()
+        is_md_heading = file_path.suffix.lower() == ".md" and cleaned.startswith("#")
+        is_numbered_heading = (
+            "\n" not in cleaned
+            and not cleaned.endswith(".")
+            and bool(_NUMBERED_HEADING_RE.match(cleaned))
+        )
+        if is_md_heading or is_numbered_heading:
+            heading = cleaned.lstrip("#").strip() if is_md_heading else cleaned
             current_heading = heading
             elements.append(
                 ParsedElement(

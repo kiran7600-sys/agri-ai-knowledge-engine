@@ -1,13 +1,42 @@
-"""Database repository for pgvector embeddings, hybrid retrieval, and retrieval test logs."""
+"""Database repository for pgvector embeddings, 3-tier keyword/fuzzy retrieval, and retrieval test logs."""
 
+import re
 from typing import Any
 from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
+_WORD_RE = re.compile(r"[A-Za-z0-9]+")
+_STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "could", "did", "do",
+    "does", "for", "from", "had", "has", "have", "how", "in", "into", "is", "it",
+    "its", "may", "might", "must", "of", "on", "or", "should", "that", "the",
+    "their", "them", "then", "there", "these", "this", "those", "to", "was",
+    "were", "what", "when", "where", "which", "who", "whom", "why", "will", "with",
+    "would", "about", "tell", "me", "give", "please", "explain", "describe",
+}
+_FUZZY_SIM_THRESHOLD = 0.55
+
 
 def _format_pgvector(values: list[float]) -> str:
     return "[" + ",".join(f"{v:.8f}" for v in values) + "]"
+
+
+def _clean_query_text(query_text: str) -> str:
+    """Collapse punctuation/repeated symbols into clean space-separated tokens."""
+    return " ".join(_WORD_RE.findall(query_text)).strip()
+
+
+def _extract_query_terms(query_text: str) -> list[str]:
+    """Return ordered, unique, meaningful query terms with stopwords removed."""
+    seen: set[str] = set()
+    terms: list[str] = []
+    for raw in _WORD_RE.findall(query_text.lower()):
+        if len(raw) < 2 or raw in _STOPWORDS or raw in seen:
+            continue
+        seen.add(raw)
+        terms.append(raw)
+    return terms
 
 
 class RetrievalRepository:
@@ -103,6 +132,21 @@ class RetrievalRepository:
                 (knowledge_record_id, vec_literal, provider, model_name, len(embedding)),
             )
 
+    def _base_search_select(self) -> str:
+        return """
+            k.id AS knowledge_record_id,
+            k.source_document_id,
+            d.title AS source_title,
+            d.file_name AS source_file_name,
+            k.record_type,
+            k.title,
+            k.section_heading,
+            k.content,
+            k.page_start,
+            k.page_end,
+            k.review_status
+        """
+
     def search_keyword(
         self,
         *,
@@ -110,55 +154,146 @@ class RetrievalRepository:
         approved_only: bool,
         limit: int,
     ) -> list[dict[str, Any]]:
+        """3-tier ranked lexical retrieval: strict FTS AND -> FTS OR -> fuzzy pg_trgm/ILIKE."""
         status_clause = (
             "k.review_status = 'approved'" if approved_only else "k.review_status <> 'rejected'"
         )
-        like_pattern = f"%{query_text.strip()}%"
+        cleaned = _clean_query_text(query_text)
+        terms = _extract_query_terms(query_text)
+        if not cleaned and not terms:
+            return []
+
+        results_by_id: dict[str, dict[str, Any]] = {}
+        ordered_results: list[dict[str, Any]] = []
+
+        def add_rows(rows: list[dict[str, Any]], tier_weight: float) -> None:
+            for row in rows:
+                rid = str(row["knowledge_record_id"])
+                if rid in results_by_id:
+                    continue
+                raw_score = float(row.pop("raw_score", 0.0) or 0.0)
+                row["score"] = round(tier_weight + raw_score, 4)
+                results_by_id[rid] = row
+                ordered_results.append(row)
+                if len(ordered_results) >= limit:
+                    break
+
+        tsv_expr = (
+            "to_tsvector('english', COALESCE(k.title, '') || ' ' || "
+            "COALESCE(k.section_heading, '') || ' ' || k.content)"
+        )
+
         with self._conn.cursor() as cur:
+            # Tier 1: Strict stemmed AND query (always scores >= 2.0, strictly above Tier 2/3)
             cur.execute(
                 f"""
                 WITH query_data AS (
                     SELECT plainto_tsquery('english', %s) AS tsq
                 )
-                SELECT
-                    k.id AS knowledge_record_id,
-                    k.source_document_id,
-                    d.title AS source_title,
-                    d.file_name AS source_file_name,
-                    k.record_type,
-                    k.title,
-                    k.section_heading,
-                    k.content,
-                    k.page_start,
-                    k.page_end,
-                    k.review_status,
-                    COALESCE(
-                        ts_rank_cd(
-                            to_tsvector('english', COALESCE(k.title, '') || ' ' || COALESCE(k.section_heading, '') || ' ' || k.content),
-                            q.tsq
-                        ),
-                        0.0
-                    )::float8 AS ft_score
+                SELECT {self._base_search_select()},
+                       LEAST(COALESCE(ts_rank_cd({tsv_expr}, q.tsq), 0.0)::float8, 0.99) AS raw_score
                 FROM public.knowledge_records k
                 JOIN public.source_documents d ON d.id = k.source_document_id
                 CROSS JOIN query_data q
                 WHERE {status_clause}
-                  AND (
-                      to_tsvector('english', COALESCE(k.title, '') || ' ' || COALESCE(k.section_heading, '') || ' ' || k.content) @@ q.tsq
-                      OR k.content ILIKE %s
-                      OR COALESCE(k.title, '') ILIKE %s
-                      OR COALESCE(k.section_heading, '') ILIKE %s
-                  )
-                ORDER BY ft_score DESC, k.page_start ASC NULLS LAST
+                  AND q.tsq <> ''::tsquery
+                  AND {tsv_expr} @@ q.tsq
+                ORDER BY raw_score DESC, k.page_start ASC NULLS LAST
                 LIMIT %s
                 """,
-                (query_text, like_pattern, like_pattern, like_pattern, limit),
+                (cleaned or query_text, limit),
             )
-            rows = list(cur.fetchall())
-        for row in rows:
-            raw_score = float(row.pop("ft_score", 0.0) or 0.0)
-            row["score"] = round(raw_score if raw_score > 0 else 0.1, 4)
-        return rows
+            add_rows(list(cur.fetchall()), tier_weight=2.0)
+
+            # Tier 2: Partial-match FTS OR fallback (ONLY when Tier 1 returns 0 rows; max score < 1.2)
+            if not ordered_results and terms:
+                or_query_expr = " | ".join(terms)
+                term_hit_parts = [f"({tsv_expr} @@ plainto_tsquery('english', %s))::int" for _ in terms]
+                term_hit_sql = " + ".join(term_hit_parts)
+                # Require at least 2 terms for longer natural-language questions to cut noise
+                min_hits = 2 if len(terms) >= 3 else 1
+                cur.execute(
+                    f"""
+                    WITH query_data AS (
+                        SELECT to_tsquery('english', %s) AS tsq
+                    ),
+                    scored AS (
+                        SELECT {self._base_search_select()},
+                               ({term_hit_sql}) AS matched_terms,
+                               COALESCE(ts_rank_cd({tsv_expr}, q.tsq), 0.0)::float8 AS ft_rank
+                        FROM public.knowledge_records k
+                        JOIN public.source_documents d ON d.id = k.source_document_id
+                        CROSS JOIN query_data q
+                        WHERE {status_clause}
+                          AND q.tsq <> ''::tsquery
+                          AND {tsv_expr} @@ q.tsq
+                    )
+                    SELECT knowledge_record_id, source_document_id, source_title, source_file_name,
+                           record_type, title, section_heading, content, page_start, page_end, review_status,
+                           ((matched_terms::float8 / %s::float8) * 0.5 + LEAST(ft_rank, 1.0) * 0.1) AS raw_score
+                    FROM scored
+                    WHERE matched_terms >= %s
+                    ORDER BY matched_terms DESC, ft_rank DESC, page_start ASC NULLS LAST
+                    LIMIT %s
+                    """,
+                    (or_query_expr, *terms, len(terms), min_hits, limit),
+                )
+                add_rows(list(cur.fetchall()), tier_weight=0.6)
+
+            # Tier 3: Typo-tolerant pg_trgm fallback (ONLY when Tier 1 & Tier 2 return 0 rows; max score < 1.0)
+            fuzzy_terms = [t for t in terms if len(t) >= 4]
+            if not ordered_results and fuzzy_terms:
+                sim_exprs = [
+                    "GREATEST("
+                    "extensions.word_similarity(%s, k.content), "
+                    "CASE WHEN k.content ILIKE %s OR COALESCE(k.title, '') ILIKE %s OR COALESCE(k.section_heading, '') ILIKE %s THEN 1.0 ELSE 0.0 END"
+                    ")"
+                    for _ in fuzzy_terms
+                ]
+                hit_exprs = [f"(({expr}) >= %s)::int" for expr in sim_exprs]
+                total_sim_sql = " + ".join(sim_exprs)
+                total_hits_sql = " + ".join(hit_exprs)
+                # Require stronger evidence on multi-word queries to keep unrelated queries at 0
+                min_fuzzy_hits = 2 if len(fuzzy_terms) >= 3 else 1
+
+                cur.execute(
+                    f"""
+                    WITH scored AS (
+                        SELECT {self._base_search_select()},
+                               ({total_hits_sql}) AS fuzzy_hits,
+                               (({total_sim_sql}) / %s::float8)::float8 AS avg_sim
+                        FROM public.knowledge_records k
+                        JOIN public.source_documents d ON d.id = k.source_document_id
+                        WHERE {status_clause}
+                    )
+                    SELECT knowledge_record_id, source_document_id, source_title, source_file_name,
+                           record_type, title, section_heading, content, page_start, page_end, review_status,
+                           avg_sim AS raw_score
+                    FROM scored
+                    WHERE fuzzy_hits >= %s
+                    ORDER BY fuzzy_hits DESC, avg_sim DESC, page_start ASC NULLS LAST
+                    LIMIT %s
+                    """,
+                    # Note CTE column order: total_hits_sql params come first, then total_sim_sql params
+                    (
+                        *[
+                            p
+                            for t in fuzzy_terms
+                            for p in (t, f"%{t}%", f"%{t}%", f"%{t}%", _FUZZY_SIM_THRESHOLD)
+                        ],
+                        *[
+                            p
+                            for t in fuzzy_terms
+                            for p in (t, f"%{t}%", f"%{t}%", f"%{t}%")
+                        ],
+                        len(fuzzy_terms),
+                        min_fuzzy_hits,
+                        limit,
+                    ),
+                )
+                add_rows(list(cur.fetchall()), tier_weight=0.0)
+
+        return ordered_results[:limit]
 
     def search_vector(
         self,
@@ -177,17 +312,7 @@ class RetrievalRepository:
             cur.execute(
                 f"""
                 SELECT
-                    k.id AS knowledge_record_id,
-                    k.source_document_id,
-                    d.title AS source_title,
-                    d.file_name AS source_file_name,
-                    k.record_type,
-                    k.title,
-                    k.section_heading,
-                    k.content,
-                    k.page_start,
-                    k.page_end,
-                    k.review_status,
+                    {self._base_search_select()},
                     (1 - (e.embedding <=> %s::extensions.vector))::float8 AS score
                 FROM public.knowledge_embeddings e
                 JOIN public.knowledge_records k ON k.id = e.knowledge_record_id

@@ -1,4 +1,4 @@
-"""Pydantic schemas for AI provider status, pgvector indexing, and retrieval testing."""
+"""Pydantic schemas for AI provider status, pgvector indexing, and precision retrieval testing."""
 
 from datetime import datetime
 from typing import Literal
@@ -10,6 +10,7 @@ from app.models.processing import RecordType, ReviewStatus
 
 RetrievalMode = Literal["auto", "hybrid", "vector", "keyword"]
 MatchMethod = Literal["vector", "keyword", "hybrid"]
+TestResponseStatus = Literal["answered", "retrieval_only", "insufficient_evidence"]
 
 
 class AIStatusResponse(BaseModel):
@@ -39,6 +40,7 @@ class IndexEmbeddingsResponse(BaseModel):
     provider: str
     model: str
     dimensions: int
+    message: str | None = None
 
 
 class RetrievalTestRequest(BaseModel):
@@ -58,21 +60,54 @@ class RetrievedChunk(BaseModel):
     title: str | None = None
     section_heading: str | None = None
     content: str
+    supporting_passage: str | None = None
     page_start: int | None = None
     page_end: int | None = None
     review_status: ReviewStatus
     match_method: MatchMethod
     score: float
+    vector_score: float | None = None
+    keyword_score: float | None = None
+    term_coverage: float | None = None
+    used_in_answer: bool = False
+
+
+class RejectedCandidate(BaseModel):
+    knowledge_record_id: UUID
+    source_document_id: UUID
+    source_title: str | None = None
+    page_start: int | None = None
+    page_end: int | None = None
+    section_heading: str | None = None
+    preview: str
+    score: float
+    vector_score: float | None = None
+    keyword_score: float | None = None
+    reason: str
+
+
+class ConceptEvidence(BaseModel):
+    concept: str
+    supported: bool
+    supporting_record_ids: list[UUID] = Field(default_factory=list)
+    missing_note: str | None = None
 
 
 class RetrievalTestResponse(BaseModel):
     query: str
+    retrieval_query: str | None = None
+    status: TestResponseStatus = "answered"
+    query_type: Literal["single", "comparative"] = "single"
     mode_used: str
     answer: str | None = None
     answer_provider: str | None = None
     answer_model: str | None = None
     answer_status_note: str | None = None
+    retrieval_note: str | None = None
+    candidate_count: int = 0
+    concepts_evaluated: list[ConceptEvidence] = Field(default_factory=list)
     citations: list[RetrievedChunk] = Field(default_factory=list)
+    rejected_candidates: list[RejectedCandidate] = Field(default_factory=list)
     latency_ms: int
     log_id: UUID | None = None
 

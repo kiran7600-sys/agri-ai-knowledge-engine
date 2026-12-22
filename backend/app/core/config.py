@@ -50,6 +50,11 @@ class Settings(BaseSettings):
     embedding_model: str = ""
     embedding_dimensions: str = ""
 
+    # Retrieval precision & reranking defaults (configurable via backend/.env)
+    retrieval_min_vector_score: float = 0.50
+    retrieval_relative_vector_gap: float = 0.12
+    retrieval_rerank_mode: str = "hybrid"
+
     @property
     def cors_origins_list(self) -> List[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]

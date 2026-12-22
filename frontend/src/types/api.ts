@@ -286,6 +286,7 @@ export const REVIEW_DECISION_LABELS: Record<ReviewDecision, string> = {
 
 export type RetrievalMode = "auto" | "hybrid" | "vector" | "keyword";
 export type MatchMethod = "vector" | "keyword" | "hybrid";
+export type TestResponseStatus = "answered" | "retrieval_only" | "insufficient_evidence";
 
 export interface AIStatusResponse {
   llm_configured: boolean;
@@ -309,6 +310,7 @@ export interface IndexEmbeddingsResponse {
   provider: string;
   model: string;
   dimensions: number;
+  message?: string | null;
 }
 
 export interface RetrievalTestRequest {
@@ -328,21 +330,54 @@ export interface RetrievedChunk {
   title: string | null;
   section_heading: string | null;
   content: string;
+  supporting_passage?: string | null;
   page_start: number | null;
   page_end: number | null;
   review_status: ReviewStatus;
   match_method: MatchMethod;
   score: number;
+  vector_score?: number | null;
+  keyword_score?: number | null;
+  term_coverage?: number | null;
+  used_in_answer?: boolean;
+}
+
+export interface RejectedCandidate {
+  knowledge_record_id: string;
+  source_document_id: string;
+  source_title: string | null;
+  page_start: number | null;
+  page_end: number | null;
+  section_heading: string | null;
+  preview: string;
+  score: number;
+  vector_score?: number | null;
+  keyword_score?: number | null;
+  reason: string;
+}
+
+export interface ConceptEvidence {
+  concept: string;
+  supported: boolean;
+  supporting_record_ids: string[];
+  missing_note?: string | null;
 }
 
 export interface RetrievalTestResponse {
   query: string;
+  retrieval_query?: string | null;
+  status: TestResponseStatus;
+  query_type?: "single" | "comparative";
   mode_used: string;
   answer: string | null;
   answer_provider: string | null;
   answer_model: string | null;
   answer_status_note: string | null;
+  retrieval_note?: string | null;
+  candidate_count?: number;
+  concepts_evaluated?: ConceptEvidence[];
   citations: RetrievedChunk[];
+  rejected_candidates?: RejectedCandidate[];
   latency_ms: number;
   log_id: string | null;
 }

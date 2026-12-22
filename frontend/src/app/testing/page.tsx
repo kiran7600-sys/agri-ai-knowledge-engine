@@ -65,6 +65,7 @@ export default function AiTestingPage() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [result, setResult] = useState<RetrievalTestResponse | null>(null);
+  const [showRejected, setShowRejected] = useState(false);
 
   const loadMetadata = useCallback(async () => {
     try {
@@ -90,7 +91,8 @@ export default function AiTestingPage() {
     try {
       const res = await indexMissingEmbeddings({ approved_only: approvedOnly, limit: 50 });
       setNotice(
-        `Indexed ${res.indexed_count} record(s) using ${res.provider} / ${res.model} (${res.dimensions} dims).`
+        res.message ??
+          `Indexed ${res.indexed_count} record(s) using ${res.provider} / ${res.model} (${res.dimensions} dims).`
       );
       await loadMetadata();
     } catch (err) {
@@ -211,6 +213,22 @@ export default function AiTestingPage() {
                 eligible ({aiStatus.approved_records_count} approved)
               </p>
             </div>
+          </div>
+        ) : null}
+
+        {aiStatus &&
+        aiStatus.embedding_configured &&
+        aiStatus.indexed_embeddings_count === 0 &&
+        aiStatus.eligible_records_count > 0 ? (
+          <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-orange-200 bg-orange-50 px-4 py-3 text-xs text-orange-950">
+            <Info className="mt-0.5 h-4 w-4 shrink-0 text-orange-600" aria-hidden="true" />
+            <p>
+              <strong>{aiStatus.eligible_records_count} knowledge record(s) are not indexed yet.</strong>{" "}
+              {approvedOnly && aiStatus.approved_records_count === 0
+                ? "All of them are pending review — uncheck 'Approved records only' or approve them in Knowledge Review Centre, then click "
+                : "Click "}
+              <strong>Index Embeddings</strong> above to enable semantic <code className="rounded bg-white px-1 py-0.5">pgvector</code> &amp; hybrid search.
+            </p>
           </div>
         ) : null}
 
@@ -337,8 +355,27 @@ export default function AiTestingPage() {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-base font-semibold text-slate-900">Response</h2>
               <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                <StatusBadge
+                  label={
+                    result.status === "insufficient_evidence"
+                      ? "Insufficient Evidence"
+                      : result.status === "answered"
+                        ? "Grounded Answer"
+                        : "Retrieval Only"
+                  }
+                  tone={
+                    result.status === "insufficient_evidence"
+                      ? "warning"
+                      : result.status === "answered"
+                        ? "success"
+                        : "neutral"
+                  }
+                />
                 <StatusBadge label={`Mode: ${result.mode_used}`} tone="brand" />
                 <span>{result.latency_ms} ms</span>
+                {result.candidate_count ? (
+                  <span>· {result.candidate_count} candidate(s) evaluated</span>
+                ) : null}
                 {result.answer_provider ? (
                   <span>
                     · {result.answer_provider} / {result.answer_model}
@@ -347,6 +384,36 @@ export default function AiTestingPage() {
               </div>
             </div>
 
+            {result.concepts_evaluated && result.concepts_evaluated.length > 0 ? (
+              <div className="mt-4 grid gap-2 sm:grid-cols-2">
+                {result.concepts_evaluated.map((ce) => (
+                  <div
+                    key={ce.concept}
+                    className={`rounded-lg border px-3.5 py-2.5 text-xs ${
+                      ce.supported
+                        ? "border-emerald-200 bg-emerald-50/70 text-emerald-900"
+                        : "border-amber-200 bg-amber-50 text-amber-900"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 font-medium">
+                      <span>{ce.concept}</span>
+                      <StatusBadge
+                        label={ce.supported ? "Supported" : "Missing Evidence"}
+                        tone={ce.supported ? "success" : "warning"}
+                      />
+                    </div>
+                    {ce.missing_note ? (
+                      <p className="mt-1 text-[11px]">{ce.missing_note}</p>
+                    ) : (
+                      <p className="mt-1 text-[11px] text-emerald-800">
+                        {ce.supporting_record_ids.length} supporting passage(s)
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+
             {result.answer ? (
               <div className="mt-4 whitespace-pre-wrap rounded-lg border border-orange-100 bg-orange-50/40 p-4 text-sm leading-relaxed text-slate-900">
                 {result.answer}
@@ -354,20 +421,41 @@ export default function AiTestingPage() {
             ) : null}
 
             {result.answer_status_note ? (
-              <p className="mt-3 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600">
+              <p
+                className={`mt-3 rounded-lg border px-4 py-3 text-xs ${
+                  result.status === "insufficient_evidence"
+                    ? "border-amber-200 bg-amber-50 text-amber-900"
+                    : "border-slate-200 bg-slate-50 text-slate-600"
+                }`}
+              >
                 {result.answer_status_note}
+              </p>
+            ) : null}
+
+            {result.retrieval_query ? (
+              <p className="mt-3 rounded-lg border border-blue-200 bg-blue-50/70 px-4 py-2.5 text-xs text-blue-900">
+                Cross-lingual search query (English):{" "}
+                <strong className="font-medium">{result.retrieval_query}</strong>
+              </p>
+            ) : null}
+
+            {result.retrieval_note && !result.retrieval_query ? (
+              <p className="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+                {result.retrieval_note}
               </p>
             ) : null}
           </section>
 
           <section className="space-y-3">
             <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">
-              Retrieved Source Citations ({result.citations.length})
+              Selected Supporting Citations ({result.citations.length})
             </h2>
 
             {result.citations.length === 0 ? (
               <div className="rounded-xl border border-slate-200 bg-white px-6 py-8 text-center text-sm text-slate-500">
-                No matching knowledge records found for this query.
+                {result.status === "insufficient_evidence"
+                  ? "No sufficiently relevant supporting citations — unrelated candidates were excluded."
+                  : "No matching knowledge records found for this query."}
               </div>
             ) : (
               result.citations.map((ch, idx) => (
@@ -381,6 +469,9 @@ export default function AiTestingPage() {
                         {idx + 1}
                       </span>
                       <StatusBadge label={ch.match_method} tone="neutral" />
+                      {ch.used_in_answer ? (
+                        <StatusBadge label="Supports Answer" tone="success" />
+                      ) : null}
                       <StatusBadge
                         label={REVIEW_STATUS_LABELS[ch.review_status]}
                         tone={reviewTone(ch.review_status)}
@@ -396,7 +487,12 @@ export default function AiTestingPage() {
                       <span className="rounded bg-slate-100 px-1.5 py-0.5 font-medium text-slate-700">
                         {formatPageRef(ch.page_start, ch.page_end)}
                       </span>
-                      <span className="text-slate-500">score {ch.score}</span>
+                      <span className="text-slate-500">
+                        score {ch.score}
+                        {ch.vector_score !== null && ch.vector_score !== undefined
+                          ? ` · vec ${ch.vector_score}`
+                          : ""}
+                      </span>
                     </div>
 
                     <button
@@ -415,13 +511,54 @@ export default function AiTestingPage() {
                       {ch.title ?? ch.section_heading}
                     </h3>
                   ) : null}
-                  <p className="mt-1.5 whitespace-pre-wrap text-sm leading-relaxed text-slate-700">
+
+                  {ch.supporting_passage ? (
+                    <blockquote className="mt-2.5 border-l-2 border-orange-400 bg-orange-50/40 px-3 py-2 text-xs italic text-slate-800">
+                      &ldquo;{ch.supporting_passage}&rdquo;
+                    </blockquote>
+                  ) : null}
+
+                  <p className="mt-2 line-clamp-4 whitespace-pre-wrap text-xs leading-relaxed text-slate-600">
                     {ch.content}
                   </p>
                 </article>
               ))
             )}
           </section>
+
+          {result.rejected_candidates && result.rejected_candidates.length > 0 ? (
+            <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
+              <button
+                type="button"
+                onClick={() => setShowRejected((prev) => !prev)}
+                className="flex w-full items-center justify-between text-left text-xs font-semibold uppercase tracking-wide text-slate-500 hover:text-slate-800"
+              >
+                <span>Filtered / Rejected Candidates ({result.rejected_candidates.length})</span>
+                <span>{showRejected ? "Hide" : "Show"}</span>
+              </button>
+              {showRejected ? (
+                <ul className="mt-3 divide-y divide-slate-100 text-xs">
+                  {result.rejected_candidates.map((rej) => (
+                    <li key={rej.knowledge_record_id} className="space-y-1 py-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-medium text-slate-800">
+                          {rej.source_title ?? "Source"} · {formatPageRef(rej.page_start, rej.page_end)}
+                        </span>
+                        <span className="text-[11px] text-slate-500">
+                          score {rej.score}
+                          {rej.vector_score !== null && rej.vector_score !== undefined
+                            ? ` · vec ${rej.vector_score}`
+                            : ""}
+                        </span>
+                      </div>
+                      <p className="text-[11px] font-medium text-amber-800">{rej.reason}</p>
+                      <p className="line-clamp-2 text-[11px] text-slate-500">{rej.preview}</p>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+            </section>
+          ) : null}
         </div>
       ) : null}
 
