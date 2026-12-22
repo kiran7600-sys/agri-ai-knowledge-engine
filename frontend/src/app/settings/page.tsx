@@ -137,6 +137,10 @@ export default function SettingsPage() {
               configured={info.integrations.ai_provider_configured}
             />
             <SettingStatusRow
+              label="Configurable Embedding Provider"
+              configured={info.integrations.embedding_provider_configured}
+            />
+            <SettingStatusRow
               label="Docling Document Processing"
               configured={info.integrations.docling_pipeline_enabled}
             />

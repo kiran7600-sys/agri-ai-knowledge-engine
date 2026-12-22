@@ -16,6 +16,7 @@ class IntegrationStatus(BaseModel):
     database_configured: bool
     storage_configured: bool
     ai_provider_configured: bool
+    embedding_provider_configured: bool
     docling_pipeline_enabled: bool
     supabase_project_ref: str | None = None
     storage_bucket: str

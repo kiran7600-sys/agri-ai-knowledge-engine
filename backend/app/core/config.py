@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     # Application
     app_name: str = "Agri AI Knowledge Engine API"
     app_env: str = "development"
-    app_version: str = "0.4.0"
+    app_version: str = "0.5.0"
     debug: bool = False
     log_level: str = "INFO"
     api_v1_prefix: str = "/api/v1"
@@ -92,6 +92,40 @@ class Settings(BaseSettings):
     @property
     def is_ai_configured(self) -> bool:
         return bool(self.ai_provider.strip() and self.ai_api_key.strip() and self.ai_model.strip())
+
+    @property
+    def effective_embedding_provider(self) -> str:
+        return self.embedding_provider.strip().lower()
+
+    @property
+    def effective_embedding_api_key(self) -> str:
+        if self.embedding_api_key.strip():
+            return self.embedding_api_key.strip()
+        if (
+            self.effective_embedding_provider
+            and self.effective_embedding_provider == self.ai_provider.strip().lower()
+        ):
+            return self.ai_api_key.strip()
+        return ""
+
+    @property
+    def embedding_dimensions_int(self) -> int:
+        raw = self.embedding_dimensions.strip()
+        if not raw:
+            return 1536
+        try:
+            value = int(raw)
+            return value if value > 0 else 1536
+        except ValueError:
+            return 1536
+
+    @property
+    def is_embedding_configured(self) -> bool:
+        return bool(
+            self.effective_embedding_provider
+            and self.effective_embedding_api_key
+            and self.embedding_model.strip()
+        )
 
 
 @lru_cache

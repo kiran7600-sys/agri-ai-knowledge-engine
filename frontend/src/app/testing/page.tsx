@@ -1,19 +1,459 @@
-import { FlaskConical } from "lucide-react";
-import { ModulePlaceholder } from "@/components/ui/ModulePlaceholder";
+"use client";
+
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import {
+  AlertCircle,
+  CheckCircle2,
+  Database,
+  Download,
+  FileText,
+  FlaskConical,
+  History,
+  Info,
+  Search,
+  Sparkles,
+} from "lucide-react";
+import {
+  fetchAIStatus,
+  fetchDocumentDownloadUrl,
+  fetchRetrievalTestLogs,
+  indexMissingEmbeddings,
+  runRetrievalTest,
+} from "@/lib/api-client";
+import {
+  RECORD_TYPE_LABELS,
+  REVIEW_STATUS_LABELS,
+  type AIStatusResponse,
+  type RetrievalMode,
+  type RetrievalTestLogItem,
+  type RetrievalTestResponse,
+  type ReviewStatus,
+} from "@/types/api";
+import { StatusBadge } from "@/components/ui/StatusBadge";
+
+function formatPageRef(start: number | null, end: number | null): string {
+  if (start === null && end === null) return "Page n/a";
+  if (start !== null && (end === null || end === start)) return `p. ${start}`;
+  return `pp. ${start ?? "?"}–${end ?? "?"}`;
+}
+
+function reviewTone(status: ReviewStatus): "neutral" | "success" | "warning" | "error" | "brand" {
+  switch (status) {
+    case "approved":
+      return "success";
+    case "rejected":
+      return "error";
+    case "needs_edit":
+      return "warning";
+    default:
+      return "brand";
+  }
+}
 
 export default function AiTestingPage() {
+  const [aiStatus, setAiStatus] = useState<AIStatusResponse | null>(null);
+  const [logs, setLogs] = useState<RetrievalTestLogItem[]>([]);
+  const [query, setQuery] = useState("");
+  const [mode, setMode] = useState<RetrievalMode>("auto");
+  const [approvedOnly, setApprovedOnly] = useState(false);
+  const [topK, setTopK] = useState(5);
+  const [generateAnswer, setGenerateAnswer] = useState(true);
+
+  const [running, setRunning] = useState(false);
+  const [indexing, setIndexing] = useState(false);
+  const [openingDocId, setOpeningDocId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [result, setResult] = useState<RetrievalTestResponse | null>(null);
+
+  const loadMetadata = useCallback(async () => {
+    try {
+      const [statusData, logsData] = await Promise.all([
+        fetchAIStatus(),
+        fetchRetrievalTestLogs(15),
+      ]);
+      setAiStatus(statusData);
+      setLogs(logsData.items);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load AI configuration status.");
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadMetadata();
+  }, [loadMetadata]);
+
+  async function handleIndexEmbeddings() {
+    setIndexing(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await indexMissingEmbeddings({ approved_only: approvedOnly, limit: 50 });
+      setNotice(
+        `Indexed ${res.indexed_count} record(s) using ${res.provider} / ${res.model} (${res.dimensions} dims).`
+      );
+      await loadMetadata();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Embedding indexing failed.");
+    } finally {
+      setIndexing(false);
+    }
+  }
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!query.trim()) {
+      setError("Enter an agricultural question or keyword to test retrieval.");
+      return;
+    }
+    setRunning(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await runRetrievalTest({
+        query: query.trim(),
+        mode,
+        approved_only: approvedOnly,
+        top_k: topK,
+        generate_answer: generateAnswer,
+      });
+      setResult(res);
+      await loadMetadata();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Knowledge test query failed.");
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  async function handleOpenOriginal(docId: string) {
+    setOpeningDocId(docId);
+    try {
+      const res = await fetchDocumentDownloadUrl(docId);
+      window.open(res.download_url, "_blank", "noopener,noreferrer");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not open original document.");
+    } finally {
+      setOpeningDocId(null);
+    }
+  }
+
   return (
-    <ModulePlaceholder
-      title="AI Knowledge Testing"
-      description="Validate retrieval accuracy and citation-grounded answers using your configurable hosted LLM provider."
-      icon={FlaskConical}
-      stepNote="Vector retrieval and provider-agnostic LLM testing are deferred to a later step"
-      plannedFeatures={[
-        "Run test queries against approved knowledge records",
-        "Inspect retrieved chunks, similarity scores, and page citations",
-        "Switch or compare configured AI providers without code changes",
-        "Log test evaluations to monitor knowledge quality over time",
-      ]}
-    />
+    <div className="space-y-6">
+      <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+          <div className="flex items-start gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-orange-50 text-orange-600">
+              <FlaskConical className="h-5 w-5" aria-hidden="true" />
+            </div>
+            <div>
+              <h1 className="text-xl font-semibold text-slate-900">AI Knowledge Testing</h1>
+              <p className="mt-0.5 text-sm text-slate-600">
+                Test keyword, vector (`pgvector`), and hybrid retrieval plus citation-grounded LLM
+                answers against your agricultural knowledge base.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void handleIndexEmbeddings()}
+            disabled={indexing || !aiStatus?.embedding_configured}
+            className="inline-flex shrink-0 items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:border-orange-300 hover:text-orange-700 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <Database className="h-4 w-4" aria-hidden="true" />
+            {indexing ? "Indexing..." : "Index Embeddings"}
+          </button>
+        </div>
+
+        {aiStatus ? (
+          <div className="mt-5 grid gap-3 sm:grid-cols-3">
+            <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-4 py-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-slate-700">Hosted LLM</span>
+                <StatusBadge
+                  label={aiStatus.llm_configured ? "Configured" : "Not configured"}
+                  tone={aiStatus.llm_configured ? "success" : "neutral"}
+                />
+              </div>
+              <p className="mt-1 text-slate-500">
+                {aiStatus.llm_configured
+                  ? `${aiStatus.llm_provider} · ${aiStatus.llm_model}`
+                  : `Supports: ${aiStatus.supported_llm_providers.join(", ")}`}
+              </p>
+            </div>
+
+            <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-4 py-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-slate-700">Embeddings</span>
+                <StatusBadge
+                  label={aiStatus.embedding_configured ? "Configured" : "Not configured"}
+                  tone={aiStatus.embedding_configured ? "success" : "neutral"}
+                />
+              </div>
+              <p className="mt-1 text-slate-500">
+                {aiStatus.embedding_configured
+                  ? `${aiStatus.embedding_provider} · ${aiStatus.embedding_model} (${aiStatus.embedding_dimensions}d)`
+                  : `Supports: ${aiStatus.supported_embedding_providers.join(", ")}`}
+              </p>
+            </div>
+
+            <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-4 py-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-slate-700">Vector Index</span>
+                <StatusBadge
+                  label={`${aiStatus.schema_vector_dimensions} dims`}
+                  tone="brand"
+                />
+              </div>
+              <p className="mt-1 text-slate-500">
+                {aiStatus.indexed_embeddings_count} indexed / {aiStatus.eligible_records_count}{" "}
+                eligible ({aiStatus.approved_records_count} approved)
+              </p>
+            </div>
+          </div>
+        ) : null}
+
+        {aiStatus && (!aiStatus.llm_configured || !aiStatus.embedding_configured) ? (
+          <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+            <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" aria-hidden="true" />
+            <p>
+              <strong>Keyword retrieval works right now without AI keys.</strong> To enable semantic{" "}
+              <code className="rounded bg-white px-1 py-0.5">pgvector</code> search and grounded AI
+              answers, set <code className="rounded bg-white px-1 py-0.5">AI_PROVIDER</code>,{" "}
+              <code className="rounded bg-white px-1 py-0.5">AI_API_KEY</code>,{" "}
+              <code className="rounded bg-white px-1 py-0.5">AI_MODEL</code> (and{" "}
+              <code className="rounded bg-white px-1 py-0.5">EMBEDDING_*</code>) in{" "}
+              <code className="rounded bg-white px-1 py-0.5">backend/.env</code> and restart the
+              backend.
+            </p>
+          </div>
+        ) : null}
+      </section>
+
+      {notice ? (
+        <div className="flex items-start gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
+          <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600" aria-hidden="true" />
+          <p>{notice}</p>
+        </div>
+      ) : null}
+
+      {error ? (
+        <div className="flex items-start gap-2.5 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-900">
+          <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-red-600" aria-hidden="true" />
+          <p>{error}</p>
+        </div>
+      ) : null}
+
+      <form
+        onSubmit={(e) => void handleSubmit(e)}
+        className="space-y-4 rounded-xl border border-slate-200 bg-white p-6 shadow-xs"
+      >
+        <div>
+          <label htmlFor="test-query" className="block text-sm font-medium text-slate-900">
+            Test Question or Search Query
+          </label>
+          <div className="mt-2 flex flex-col gap-3 sm:flex-row">
+            <div className="relative flex-1">
+              <Search
+                className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
+                aria-hidden="true"
+              />
+              <input
+                id="test-query"
+                type="text"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="e.g., How does Alternate Wetting and Drying affect rice water usage?"
+                className="w-full rounded-lg border border-slate-300 py-2.5 pl-9 pr-3 text-sm text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={running}
+              className="inline-flex items-center justify-center gap-2 rounded-lg bg-orange-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-orange-700 disabled:opacity-60"
+            >
+              <Sparkles className="h-4 w-4" aria-hidden="true" />
+              {running ? "Running..." : "Run Test"}
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-4 text-xs text-slate-700">
+          <label className="flex items-center gap-2">
+            <span>Mode</span>
+            <select
+              value={mode}
+              onChange={(e) => setMode(e.target.value as RetrievalMode)}
+              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-orange-500 focus:outline-none"
+            >
+              <option value="auto">Auto (Hybrid / Keyword)</option>
+              <option value="keyword">Keyword Only</option>
+              <option value="hybrid">Hybrid (RRF)</option>
+              <option value="vector">Vector Only</option>
+            </select>
+          </label>
+
+          <label className="flex items-center gap-2">
+            <span>Top K</span>
+            <select
+              value={topK}
+              onChange={(e) => setTopK(Number(e.target.value))}
+              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-orange-500 focus:outline-none"
+            >
+              {[3, 5, 8, 10].map((k) => (
+                <option key={k} value={k}>
+                  {k}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={approvedOnly}
+              onChange={(e) => setApprovedOnly(e.target.checked)}
+              className="h-4 w-4 rounded border-slate-300 text-orange-600 focus:ring-orange-500"
+            />
+            <span>Approved records only</span>
+          </label>
+
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={generateAnswer}
+              onChange={(e) => setGenerateAnswer(e.target.checked)}
+              className="h-4 w-4 rounded border-slate-300 text-orange-600 focus:ring-orange-500"
+            />
+            <span>Generate grounded AI answer</span>
+          </label>
+        </div>
+      </form>
+
+      {result ? (
+        <div className="space-y-5">
+          <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-base font-semibold text-slate-900">Response</h2>
+              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                <StatusBadge label={`Mode: ${result.mode_used}`} tone="brand" />
+                <span>{result.latency_ms} ms</span>
+                {result.answer_provider ? (
+                  <span>
+                    · {result.answer_provider} / {result.answer_model}
+                  </span>
+                ) : null}
+              </div>
+            </div>
+
+            {result.answer ? (
+              <div className="mt-4 whitespace-pre-wrap rounded-lg border border-orange-100 bg-orange-50/40 p-4 text-sm leading-relaxed text-slate-900">
+                {result.answer}
+              </div>
+            ) : null}
+
+            {result.answer_status_note ? (
+              <p className="mt-3 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600">
+                {result.answer_status_note}
+              </p>
+            ) : null}
+          </section>
+
+          <section className="space-y-3">
+            <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">
+              Retrieved Source Citations ({result.citations.length})
+            </h2>
+
+            {result.citations.length === 0 ? (
+              <div className="rounded-xl border border-slate-200 bg-white px-6 py-8 text-center text-sm text-slate-500">
+                No matching knowledge records found for this query.
+              </div>
+            ) : (
+              result.citations.map((ch, idx) => (
+                <article
+                  key={ch.knowledge_record_id}
+                  className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-orange-100 text-[11px] font-semibold text-orange-700">
+                        {idx + 1}
+                      </span>
+                      <StatusBadge label={ch.match_method} tone="neutral" />
+                      <StatusBadge
+                        label={REVIEW_STATUS_LABELS[ch.review_status]}
+                        tone={reviewTone(ch.review_status)}
+                      />
+                      <StatusBadge
+                        label={RECORD_TYPE_LABELS[ch.record_type]}
+                        tone="neutral"
+                      />
+                      <span className="inline-flex items-center gap-1 font-medium text-slate-800">
+                        <FileText className="h-3.5 w-3.5 text-orange-500" aria-hidden="true" />
+                        {ch.source_title ?? ch.source_file_name ?? "Source document"}
+                      </span>
+                      <span className="rounded bg-slate-100 px-1.5 py-0.5 font-medium text-slate-700">
+                        {formatPageRef(ch.page_start, ch.page_end)}
+                      </span>
+                      <span className="text-slate-500">score {ch.score}</span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenOriginal(ch.source_document_id)}
+                      disabled={openingDocId === ch.source_document_id}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:border-orange-300 hover:text-orange-700 disabled:opacity-60"
+                    >
+                      <Download className="h-3 w-3" aria-hidden="true" />
+                      Original
+                    </button>
+                  </div>
+
+                  {ch.title || ch.section_heading ? (
+                    <h3 className="mt-3 text-sm font-semibold text-slate-900">
+                      {ch.title ?? ch.section_heading}
+                    </h3>
+                  ) : null}
+                  <p className="mt-1.5 whitespace-pre-wrap text-sm leading-relaxed text-slate-700">
+                    {ch.content}
+                  </p>
+                </article>
+              ))
+            )}
+          </section>
+        </div>
+      ) : null}
+
+      <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
+        <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-slate-500">
+          <History className="h-3.5 w-3.5" aria-hidden="true" />
+          Recent Retrieval Test Logs ({logs.length})
+        </div>
+
+        {logs.length === 0 ? (
+          <p className="mt-3 text-xs text-slate-500">No retrieval test queries logged yet.</p>
+        ) : (
+          <ul className="mt-3 divide-y divide-slate-100 text-xs">
+            {logs.map((item) => (
+              <li key={item.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                <div>
+                  <p className="font-medium text-slate-900">{item.query_text}</p>
+                  <p className="text-[11px] text-slate-500">
+                    {item.retrieved_count} citation{item.retrieved_count === 1 ? "" : "s"}
+                    {item.provider ? ` · ${item.provider}` : ""}
+                    {item.model_name ? ` / ${item.model_name}` : ""}
+                    {item.latency_ms !== null ? ` · ${item.latency_ms} ms` : ""}
+                  </p>
+                </div>
+                <span className="text-[11px] text-slate-400">
+                  {new Date(item.created_at).toLocaleString()}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+    </div>
   );
 }

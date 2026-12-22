@@ -1,7 +1,9 @@
 import type {
+  AIStatusResponse,
   ApiErrorBody,
   DashboardMetrics,
   HealthResponse,
+  IndexEmbeddingsResponse,
   IntegrationCheckResponse,
   KnowledgeRecordListResponse,
   KnowledgeReviewActionResponse,
@@ -10,6 +12,9 @@ import type {
   ProcessingJob,
   ProcessingJobDetail,
   ProcessingJobListResponse,
+  RetrievalTestLogListResponse,
+  RetrievalTestRequest,
+  RetrievalTestResponse,
   SignedDownloadUrlResponse,
   SourceDocument,
   SourceDocumentListResponse,
@@ -220,4 +225,33 @@ export function fetchKnowledgeReviewHistory(
 
 export function fetchDashboardMetrics(): Promise<DashboardMetrics> {
   return apiFetch<DashboardMetrics>("/api/v1/system/metrics");
+}
+
+export function fetchAIStatus(): Promise<AIStatusResponse> {
+  return apiFetch<AIStatusResponse>("/api/v1/ai/status");
+}
+
+export function indexMissingEmbeddings(payload: {
+  approved_only: boolean;
+  limit?: number;
+}): Promise<IndexEmbeddingsResponse> {
+  return apiFetch<IndexEmbeddingsResponse>("/api/v1/ai/embeddings/index", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function runRetrievalTest(
+  payload: RetrievalTestRequest
+): Promise<RetrievalTestResponse> {
+  return apiFetch<RetrievalTestResponse>("/api/v1/ai/test", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchRetrievalTestLogs(limit = 20): Promise<RetrievalTestLogListResponse> {
+  return apiFetch<RetrievalTestLogListResponse>(`/api/v1/ai/logs?limit=${limit}`);
 }

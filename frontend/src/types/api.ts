@@ -21,6 +21,7 @@ export interface IntegrationStatus {
   database_configured: boolean;
   storage_configured: boolean;
   ai_provider_configured: boolean;
+  embedding_provider_configured: boolean;
   docling_pipeline_enabled: boolean;
   supabase_project_ref: string | null;
   storage_bucket: string;
@@ -282,3 +283,82 @@ export const REVIEW_DECISION_LABELS: Record<ReviewDecision, string> = {
   needs_edit: "Needs Edit",
   edited: "Content Edited",
 };
+
+export type RetrievalMode = "auto" | "hybrid" | "vector" | "keyword";
+export type MatchMethod = "vector" | "keyword" | "hybrid";
+
+export interface AIStatusResponse {
+  llm_configured: boolean;
+  llm_provider: string | null;
+  llm_model: string | null;
+  embedding_configured: boolean;
+  embedding_provider: string | null;
+  embedding_model: string | null;
+  embedding_dimensions: number;
+  schema_vector_dimensions: number;
+  indexed_embeddings_count: number;
+  approved_records_count: number;
+  eligible_records_count: number;
+  supported_llm_providers: string[];
+  supported_embedding_providers: string[];
+}
+
+export interface IndexEmbeddingsResponse {
+  indexed_count: number;
+  skipped_count: number;
+  provider: string;
+  model: string;
+  dimensions: number;
+}
+
+export interface RetrievalTestRequest {
+  query: string;
+  mode: RetrievalMode;
+  approved_only: boolean;
+  top_k: number;
+  generate_answer: boolean;
+}
+
+export interface RetrievedChunk {
+  knowledge_record_id: string;
+  source_document_id: string;
+  source_title: string | null;
+  source_file_name: string | null;
+  record_type: RecordType;
+  title: string | null;
+  section_heading: string | null;
+  content: string;
+  page_start: number | null;
+  page_end: number | null;
+  review_status: ReviewStatus;
+  match_method: MatchMethod;
+  score: number;
+}
+
+export interface RetrievalTestResponse {
+  query: string;
+  mode_used: string;
+  answer: string | null;
+  answer_provider: string | null;
+  answer_model: string | null;
+  answer_status_note: string | null;
+  citations: RetrievedChunk[];
+  latency_ms: number;
+  log_id: string | null;
+}
+
+export interface RetrievalTestLogItem {
+  id: string;
+  query_text: string;
+  provider: string | null;
+  model_name: string | null;
+  retrieved_count: number;
+  response_text: string | null;
+  latency_ms: number | null;
+  created_at: string;
+}
+
+export interface RetrievalTestLogListResponse {
+  items: RetrievalTestLogItem[];
+  total: number;
+}

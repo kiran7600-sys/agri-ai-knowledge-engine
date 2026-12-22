@@ -21,7 +21,7 @@ export default function DashboardPage() {
               agricultural books, research papers, technical publications, tables, and diagrams.
             </p>
           </div>
-          <StatusBadge label="Step 4 · Review Ready" tone="brand" />
+          <StatusBadge label="Step 5 · AI Testing Ready" tone="brand" />
         </div>
       </section>
 

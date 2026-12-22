@@ -20,6 +20,7 @@ def _get_integration_status(settings: Settings) -> IntegrationStatus:
         database_configured=settings.is_database_configured,
         storage_configured=settings.is_storage_configured,
         ai_provider_configured=settings.is_ai_configured,
+        embedding_provider_configured=settings.is_embedding_configured,
         docling_pipeline_enabled=is_docling_available(),
         supabase_project_ref=settings.supabase_project_ref,
         storage_bucket=settings.supabase_storage_bucket,
