@@ -1,8 +1,12 @@
 """Business logic for configurable AI provider status, pgvector indexing, precision retrieval, and verified citation generation."""
 
+import asyncio
+from collections import OrderedDict
+from dataclasses import dataclass
 import json
 import logging
 import re
+import threading
 import time
 from typing import Any
 from uuid import UUID
@@ -40,6 +44,61 @@ from app.services.retrieval_ranker import (
 
 logger = logging.getLogger(__name__)
 
+# Short-lived in-memory caches (zero impact on retrieval accuracy, thresholds, or citations)
+_EMBED_COUNT_TTL_SECONDS = 45.0
+_TRANSLATION_CACHE_TTL_SECONDS = 1800.0
+_TRANSLATION_CACHE_MAX_SIZE = 256
+_cache_lock = threading.Lock()
+_embed_count_cache: dict[tuple[str | None, str | None], tuple[float, int]] = {}
+_translation_cache: OrderedDict[str, tuple[float, str]] = OrderedDict()
+
+
+def invalidate_embedding_count_cache() -> None:
+    with _cache_lock:
+        _embed_count_cache.clear()
+
+
+def _get_cached_indexed_count(settings: Settings, provider: str | None, model_name: str | None) -> int:
+    key = (provider, model_name)
+    now = time.monotonic()
+    with _cache_lock:
+        cached = _embed_count_cache.get(key)
+        if cached is not None and (now - cached[0]) < _EMBED_COUNT_TTL_SECONDS:
+            return cached[1]
+    with get_db_connection(settings) as conn:
+        counts = RetrievalRepository(conn).get_embedding_counts(
+            provider=provider,
+            model_name=model_name,
+        )
+    indexed = int(counts["indexed_embeddings_count"])
+    with _cache_lock:
+        _embed_count_cache[key] = (time.monotonic(), indexed)
+    return indexed
+
+
+def _get_cached_translation(original_query: str) -> str | None:
+    key = " ".join(original_query.split())
+    now = time.monotonic()
+    with _cache_lock:
+        entry = _translation_cache.get(key)
+        if entry is None:
+            return None
+        ts, translated = entry
+        if (now - ts) >= _TRANSLATION_CACHE_TTL_SECONDS:
+            _translation_cache.pop(key, None)
+            return None
+        _translation_cache.move_to_end(key)
+        return translated
+
+
+def _store_cached_translation(original_query: str, translated: str) -> None:
+    key = " ".join(original_query.split())
+    with _cache_lock:
+        _translation_cache[key] = (time.monotonic(), translated)
+        _translation_cache.move_to_end(key)
+        while len(_translation_cache) > _TRANSLATION_CACHE_MAX_SIZE:
+            _translation_cache.popitem(last=False)
+
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 _BRACKET_INDEX_RE = re.compile(r"\[(\d+)\]")
 # Detect non-Latin scripts (Devanagari/Marathi/Hindi, Tamil, Telugu, Kannada, Malayalam, Bengali, Gujarati, etc.)
@@ -55,9 +114,101 @@ _TRANSLATE_SYSTEM_PROMPT = (
     "no explanation, and no markdown."
 )
 
+# Explicit response-language request patterns (checked before script/language detection)
+_SUPPORTED_LANG_NAMES = (
+    "english|marathi|hindi|tamil|telugu|kannada|malayalam|bengali|gujarati|"
+    "punjabi|spanish|french|german|arabic|japanese|chinese"
+)
+_EXPLICIT_LANG_EN_RE = re.compile(
+    rf"(?:\b(?:answer|respond|reply|explain|write|translate|give(?:\s+(?:the\s+)?answer)?)\s+in\s+({_SUPPORTED_LANG_NAMES})\b)"
+    rf"|(?:\bin\s+({_SUPPORTED_LANG_NAMES})\s*(?:please|only|[?.!]|$))",
+    re.IGNORECASE,
+)
+_EXPLICIT_LANG_MR_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"मराठी(?:त|मध्ये)(?:\s|$|[.,!?])"), "Marathi"),
+    (re.compile(r"इंग्रजी(?:त|मध्ये)(?:\s|$|[.,!?])"), "English"),
+    (re.compile(r"हिंदी(?:त|मध्ये)(?:\s|$|[.,!?])"), "Hindi"),
+)
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+_MARATHI_MARKERS = {
+    "आहे", "आहेत", "होते", "होती", "झाली", "झाला", "झाले", "काय", "कशी", "कसा", "कसे",
+    "कधी", "कोणते", "कोणत्या", "कोणता", "कोणती", "कुठे", "कोठे", "कशामुळे", "फरक", "यात",
+    "यातील", "साठी", "मध्ये", "द्या", "सांगा", "लिहा", "करा", "असावे", "असते", "द्राक्ष",
+    "द्राक्षाचे", "द्राक्षाची", "लागवड", "लागवडीचा", "लागवडीची", "लागवडीच्या", "बटाट्यावरील",
+    "बुरशीनाशकाचे", "नाही", "आणि", "किंवा",
+}
+_HINDI_MARKERS = {
+    "है", "हैं", "था", "थी", "थे", "हुआ", "हुई", "क्या", "कैसे", "कैसा", "कैसी", "कब",
+    "कौन", "कहाँ", "कहां", "क्यों", "अंतर", "इसमें", "के", "की", "का", "में", "लिए",
+    "बताएं", "बताइए", "दें", "लिखें", "चाहिए", "होता", "होती", "नहीं", "और", "या",
+}
+_OTHER_SCRIPT_LANGUAGES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"[\u0B80-\u0BFF]"), "Tamil"),
+    (re.compile(r"[\u0C00-\u0C7F]"), "Telugu"),
+    (re.compile(r"[\u0C80-\u0CFF]"), "Kannada"),
+    (re.compile(r"[\u0D00-\u0D7F]"), "Malayalam"),
+    (re.compile(r"[\u0980-\u09FF]"), "Bengali"),
+    (re.compile(r"[\u0A80-\u0AFF]"), "Gujarati"),
+    (re.compile(r"[\u0A00-\u0A7F]"), "Punjabi"),
+    (re.compile(r"[\u0600-\u06FF]"), "Arabic"),
+    (re.compile(r"[\u3040-\u30FF]"), "Japanese"),
+    (re.compile(r"[\uAC00-\uD7AF]"), "Korean"),
+    (re.compile(r"[\u4E00-\u9FFF]"), "Chinese"),
+    (re.compile(r"[\u0400-\u04FF]"), "Russian"),
+)
+
+
+@dataclass(slots=True)
+class ResponseLanguage:
+    """Resolved target response language for answer generation."""
+
+    name: str
+    source: str  # "explicit_request" | "detected"
+
+    @property
+    def instruction(self) -> str:
+        if self.source == "explicit_request":
+            return f"{self.name} (explicitly requested by the user)"
+        return f"{self.name} (detected from the user's question)"
+
+
+def _detect_response_language(query_text: str) -> ResponseLanguage:
+    """Determine response language: explicit request first, then script/language detection."""
+    text = query_text.strip()
+
+    # 1. Explicit user language request in English
+    en_match = _EXPLICIT_LANG_EN_RE.search(text)
+    if en_match:
+        lang_name = (en_match.group(1) or en_match.group(2) or "").strip().capitalize()
+        if lang_name:
+            return ResponseLanguage(name=lang_name, source="explicit_request")
+
+    # 2. Explicit user language request in Marathi/Devanagari
+    for pattern, lang_name in _EXPLICIT_LANG_MR_PATTERNS:
+        if pattern.search(text):
+            return ResponseLanguage(name=lang_name, source="explicit_request")
+
+    # 3. Devanagari script detection (distinguish Marathi vs Hindi)
+    if _DEVANAGARI_RE.search(text):
+        tokens = re.findall(r"[\u0900-\u097F]+", text)
+        mr_score = sum(1 for tok in tokens if tok in _MARATHI_MARKERS) + (2 if "ळ" in text else 0)
+        hi_score = sum(1 for tok in tokens if tok in _HINDI_MARKERS)
+        if hi_score > mr_score:
+            return ResponseLanguage(name="Hindi", source="detected")
+        return ResponseLanguage(name="Marathi", source="detected")
+
+    # 4. Other non-Latin scripts
+    for pattern, lang_name in _OTHER_SCRIPT_LANGUAGES:
+        if pattern.search(text):
+            return ResponseLanguage(name=lang_name, source="detected")
+
+    # 5. Default Latin script -> English
+    return ResponseLanguage(name="English", source="detected")
+
+
 _SYSTEM_PROMPT = (
     "You are an agricultural knowledge verification assistant for the Agri AI Knowledge Engine.\n"
-    "You will receive a Question and numbered Reference Excerpts [1], [2], ...\n"
+    "You will receive a Question, a Required Response Language, and numbered Reference Excerpts [1], [2], ...\n"
     "Answer STRICTLY using ONLY the facts explicitly stated in the provided excerpts.\n"
     "Return ONLY valid JSON (no markdown fences, no extra prose) with this exact shape:\n"
     "{\n"
@@ -67,9 +218,12 @@ _SYSTEM_PROMPT = (
     '  "supporting_quotes": {"1": "Short verbatim quote copied from excerpt 1"},\n'
     '  "rejected_reasons": {"2": "Brief reason why excerpt 2 does not directly support answering the question"}\n'
     "}\n"
-    "Strict rules:\n"
-    "- Write the \"answer\" field in the SAME language as the user's Question (for example, respond in natural Marathi if the Question is in Marathi).\n"
-    "- Keep scientific names (e.g., Vitis vinifera L.), numbers, proper nouns, and verbatim \"supporting_quotes\" in the original excerpt language so citations remain verifiable against the source document.\n"
+    "Strict language & grounding rules:\n"
+    "- Write the \"answer\" field strictly in the specified Required Response Language (an explicit language request from the user always overrides the question's language).\n"
+    "- When responding in Marathi or another non-English language, preserve technical agricultural terms in English (or include the English term in parentheses) whenever translation could cause confusion or change meaning.\n"
+    "- DO NOT translate source citations, document titles, page numbers, scientific names (e.g., Vitis vinifera L.), chemical/product names, proper nouns, or numbers.\n"
+    "- Keep \"supporting_quotes\" strictly verbatim in the original excerpt language so citations remain verifiable against the source document.\n"
+    "- NEVER add, infer, assume, or introduce unsupported information during translation or answer generation; state ONLY facts explicitly supported by the excerpts.\n"
     "- Include ONLY excerpt indices that DIRECTLY support a specific statement in your answer.\n"
     "- Read each excerpt in its ENTIRETY from start to finish (never judge only by its opening sentence).\n"
     "- If an excerpt states a historical account, definition, or fact that answers the question anywhere inside it, set sufficient_evidence to true and cite that excerpt.\n"
@@ -80,7 +234,7 @@ _SYSTEM_PROMPT = (
 
 _COMPARATIVE_SYSTEM_PROMPT = (
     "You are an agricultural knowledge verification assistant for the Agri AI Knowledge Engine.\n"
-    "You will receive a comparative Question, the separate Concepts being compared, and numbered Reference Excerpts [1], [2], ...\n"
+    "You will receive a comparative Question, a Required Response Language, the separate Concepts being compared, and numbered Reference Excerpts [1], [2], ...\n"
     "Evidence for each concept MAY appear in DIFFERENT excerpts — do NOT require any single excerpt to mention both concepts or state the difference explicitly.\n"
     "Answer STRICTLY using ONLY facts explicitly stated in the provided excerpts.\n"
     "Return ONLY valid JSON (no markdown fences, no extra prose) with this exact shape:\n"
@@ -94,9 +248,12 @@ _COMPARATIVE_SYSTEM_PROMPT = (
     '  "supporting_quotes": {"1": "Short verbatim quote from excerpt 1", "2": "Short verbatim quote from excerpt 2"},\n'
     '  "rejected_reasons": {"3": "Brief reason why excerpt 3 was not needed"}\n'
     "}\n"
-    "Strict rules:\n"
-    "- Write the \"answer\" field (and any \"missing_note\") in the SAME language as the user's Question (for example, respond in natural Marathi if the Question is in Marathi).\n"
-    "- Keep scientific names, numbers, proper nouns, and verbatim \"supporting_quotes\" in the original excerpt language so citations remain verifiable against the source document.\n"
+    "Strict language & grounding rules:\n"
+    "- Write the \"answer\" field (and any \"missing_note\") strictly in the specified Required Response Language (an explicit language request from the user always overrides the question's language).\n"
+    "- When responding in Marathi or another non-English language, preserve technical agricultural terms in English (or include the English term in parentheses) whenever translation could cause confusion or change meaning.\n"
+    "- DO NOT translate source citations, document titles, page numbers, scientific names, chemical/product names, proper nouns, or numbers.\n"
+    "- Keep \"supporting_quotes\" strictly verbatim in the original excerpt language so citations remain verifiable against the source document.\n"
+    "- NEVER add, infer, assume, or introduce unsupported information during translation or answer generation; state ONLY facts explicitly supported by the excerpts.\n"
     "- Evaluate EACH listed concept independently by reading every excerpt in FULL.\n"
     "- Set sufficient_evidence to true ONLY when ALL listed concepts have at least one supporting excerpt with concrete facts.\n"
     "- If ANY concept is unsupported, set sufficient_evidence to false, explain what is missing in missing_note, set answer to \"\", and set cited_indices to [].\n"
@@ -113,14 +270,21 @@ async def _translate_query_for_retrieval(settings: Settings, original_query: str
     """Translate a non-Latin query (e.g. Marathi) to English strictly for retrieval."""
     if not _has_non_latin_script(original_query) or not settings.is_ai_configured:
         return None
+    cached = _get_cached_translation(original_query)
+    if cached is not None:
+        logger.info("Cross-lingual query translation cache hit: %r -> %r", original_query, cached)
+        return cached
     try:
         llm = create_llm_provider(settings)
         res = await llm.generate_answer(
             system_prompt=_TRANSLATE_SYSTEM_PROMPT,
             user_prompt=original_query,
+            timeout_seconds=12.0,
+            max_output_tokens=128,
         )
         translated = res.text.strip().strip('"').strip("'")
         if translated and len(translated) >= 2:
+            _store_cached_translation(original_query, translated)
             logger.info("Translated cross-lingual query for retrieval: %r -> %r", original_query, translated)
             return translated
     except Exception as exc:
@@ -339,6 +503,8 @@ async def index_missing_embeddings(
                 model_name=provider.model_name,
             )
 
+    invalidate_embedding_count_cache()
+
     return IndexEmbeddingsResponse(
         indexed_count=len(pending),
         skipped_count=0,
@@ -347,6 +513,40 @@ async def index_missing_embeddings(
         dimensions=SCHEMA_VECTOR_DIMENSIONS,
         message=f"Indexed {len(pending)} knowledge record(s) with {provider.provider_name}/{provider.model_name}.",
     )
+
+
+def _search_keyword_sync(
+    settings: Settings,
+    *,
+    query_text: str,
+    approved_only: bool,
+    limit: int,
+) -> list[dict[str, Any]]:
+    with get_db_connection(settings) as conn:
+        return RetrievalRepository(conn).search_keyword(
+            query_text=query_text,
+            approved_only=approved_only,
+            limit=limit,
+        )
+
+
+def _search_vector_sync(
+    settings: Settings,
+    *,
+    query_embedding: list[float],
+    provider: str,
+    model_name: str,
+    approved_only: bool,
+    limit: int,
+) -> list[dict[str, Any]]:
+    with get_db_connection(settings) as conn:
+        return RetrievalRepository(conn).search_vector(
+            query_embedding=query_embedding,
+            provider=provider,
+            model_name=model_name,
+            approved_only=approved_only,
+            limit=limit,
+        )
 
 
 async def _retrieve_for_query(
@@ -361,30 +561,47 @@ async def _retrieve_for_query(
     use_vector: bool,
     use_keyword: bool,
 ) -> tuple[list[RankedCandidate], list[RejectedCandidate], set[str], str]:
-    """Run vector + keyword retrieval and strict threshold ranking for one query/concept."""
+    """Run vector + keyword retrieval concurrently and apply strict threshold ranking."""
     vector_rows: list[dict[str, Any]] = []
     keyword_rows: list[dict[str, Any]] = []
+    should_embed = use_vector and settings.is_embedding_configured and indexed_count > 0
 
-    if use_keyword:
-        with get_db_connection(settings) as conn:
-            keyword_rows = RetrievalRepository(conn).search_keyword(
-                query_text=query_text,
-                approved_only=approved_only,
-                limit=candidate_limit,
-            )
+    emb_provider = create_embedding_provider(settings) if should_embed else None
 
-    if use_vector and settings.is_embedding_configured and indexed_count > 0:
-        emb_provider = create_embedding_provider(settings)
+    if use_keyword and emb_provider is not None:
+        kw_task = asyncio.to_thread(
+            _search_keyword_sync,
+            settings,
+            query_text=query_text,
+            approved_only=approved_only,
+            limit=candidate_limit,
+        )
+        emb_task = emb_provider.embed_texts([query_text])
+        keyword_rows, q_vecs = await asyncio.gather(kw_task, emb_task)
+    elif use_keyword:
+        keyword_rows = await asyncio.to_thread(
+            _search_keyword_sync,
+            settings,
+            query_text=query_text,
+            approved_only=approved_only,
+            limit=candidate_limit,
+        )
+        q_vecs = []
+    elif emb_provider is not None:
         q_vecs = await emb_provider.embed_texts([query_text])
-        if q_vecs and len(q_vecs[0]) == SCHEMA_VECTOR_DIMENSIONS:
-            with get_db_connection(settings) as conn:
-                vector_rows = RetrievalRepository(conn).search_vector(
-                    query_embedding=q_vecs[0],
-                    provider=emb_provider.provider_name,
-                    model_name=emb_provider.model_name,
-                    approved_only=approved_only,
-                    limit=candidate_limit,
-                )
+    else:
+        q_vecs = []
+
+    if emb_provider is not None and q_vecs and len(q_vecs[0]) == SCHEMA_VECTOR_DIMENSIONS:
+        vector_rows = await asyncio.to_thread(
+            _search_vector_sync,
+            settings,
+            query_embedding=q_vecs[0],
+            provider=emb_provider.provider_name,
+            model_name=emb_provider.model_name,
+            approved_only=approved_only,
+            limit=candidate_limit,
+        )
 
     selected, rejected_infos = rank_and_filter_candidates(
         query=query_text,
@@ -427,12 +644,12 @@ async def _retrieve_and_rank(
 
     indexed_count = 0
     if use_vector and settings.is_embedding_configured:
-        with get_db_connection(settings) as conn:
-            counts = RetrievalRepository(conn).get_embedding_counts(
-                provider=settings.effective_embedding_provider,
-                model_name=settings.embedding_model.strip(),
-            )
-            indexed_count = counts["indexed_embeddings_count"]
+        indexed_count = await asyncio.to_thread(
+            _get_cached_indexed_count,
+            settings,
+            settings.effective_embedding_provider,
+            settings.embedding_model.strip(),
+        )
         if indexed_count == 0:
             retrieval_note = (
                 "0 vector embeddings are indexed for the active model. "
@@ -555,6 +772,12 @@ async def _generate_verified_answer(
         )
         context_blocks.append(f"[{idx}] ({label})\n{cand.row['content']}")
 
+    response_language = _detect_response_language(query_text)
+    logger.info(
+        "Resolved response language: %s (%s)",
+        response_language.name,
+        response_language.source,
+    )
     system_prompt = _COMPARATIVE_SYSTEM_PROMPT if plan.is_comparative else _SYSTEM_PROMPT
     concept_block = (
         f"Concepts to compare: {', '.join(plan.concepts)}\n\n"
@@ -562,7 +785,8 @@ async def _generate_verified_answer(
         else ""
     )
     user_prompt = (
-        f"Question: {query_text}\n\n"
+        f"Question: {query_text}\n"
+        f"Required Response Language: {response_language.instruction}\n\n"
         f"{concept_block}"
         f"Reference Excerpts:\n" + "\n\n---\n\n".join(context_blocks)
     )
@@ -716,9 +940,35 @@ async def _generate_verified_answer(
     )
 
 
+def _persist_retrieval_test_log(
+    settings: Settings,
+    *,
+    query_text: str,
+    provider: str | None,
+    model_name: str | None,
+    retrieved_ids: list[str],
+    response_text: str | None,
+    latency_ms: int,
+) -> UUID | None:
+    try:
+        with get_db_connection(settings) as conn:
+            return RetrievalRepository(conn).log_retrieval_test(
+                query_text=query_text,
+                provider=provider,
+                model_name=model_name,
+                retrieved_ids=retrieved_ids,
+                response_text=response_text,
+                latency_ms=latency_ms,
+            )
+    except Exception as exc:
+        logger.warning("Failed to record retrieval test log: %s", exc)
+        return None
+
+
 async def run_retrieval_test(
     settings: Settings,
     payload: RetrievalTestRequest,
+    background_tasks: Any | None = None,
 ) -> RetrievalTestResponse:
     started = time.perf_counter()
     query_text = payload.query.strip()
@@ -824,21 +1074,36 @@ async def run_retrieval_test(
 
     latency_ms = int((time.perf_counter() - started) * 1000)
 
+    log_provider = answer_provider or (
+        settings.effective_embedding_provider if mode_used == "vector" else "postgres-keyword"
+    )
+    log_model = answer_model or (
+        settings.embedding_model.strip() or None if mode_used == "vector" else "fts+trgm"
+    )
+    log_retrieved_ids = [str(c.knowledge_record_id) for c in final_citations]
     log_id: UUID | None = None
-    try:
-        with get_db_connection(settings) as conn:
-            log_id = RetrievalRepository(conn).log_retrieval_test(
-                query_text=query_text,
-                provider=answer_provider
-                or (settings.effective_embedding_provider if mode_used == "vector" else "postgres-keyword"),
-                model_name=answer_model
-                or (settings.embedding_model.strip() or None if mode_used == "vector" else "fts+trgm"),
-                retrieved_ids=[str(c.knowledge_record_id) for c in final_citations],
-                response_text=answer,
-                latency_ms=latency_ms,
-            )
-    except Exception as exc:
-        logger.warning("Failed to record retrieval test log: %s", exc)
+
+    if background_tasks is not None:
+        background_tasks.add_task(
+            _persist_retrieval_test_log,
+            settings,
+            query_text=query_text,
+            provider=log_provider,
+            model_name=log_model,
+            retrieved_ids=log_retrieved_ids,
+            response_text=answer,
+            latency_ms=latency_ms,
+        )
+    else:
+        log_id = _persist_retrieval_test_log(
+            settings,
+            query_text=query_text,
+            provider=log_provider,
+            model_name=log_model,
+            retrieved_ids=log_retrieved_ids,
+            response_text=answer,
+            latency_ms=latency_ms,
+        )
 
     return RetrievalTestResponse(
         query=query_text,

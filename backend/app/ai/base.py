@@ -20,7 +20,14 @@ class LLMProvider(ABC):
     model_name: str
 
     @abstractmethod
-    async def generate_answer(self, *, system_prompt: str, user_prompt: str) -> LLMResult:
+    async def generate_answer(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        timeout_seconds: float | None = None,
+        max_output_tokens: int | None = None,
+    ) -> LLMResult:
         """Generate a grounded text response."""
 
 

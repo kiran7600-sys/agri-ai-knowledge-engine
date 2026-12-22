@@ -28,6 +28,11 @@ class Settings(BaseSettings):
     port: int = 8000
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
 
+    # Single-admin authentication (Option A)
+    # In production (APP_ENV=production), ADMIN_ACCESS_TOKEN MUST be set (fail-closed).
+    admin_access_token: str = ""
+    admin_session_ttl_hours: int = 168
+
     # Supabase PostgreSQL & Storage (secret values are never returned in API responses)
     supabase_url: str = ""
     supabase_publishable_key: str = ""
@@ -54,6 +59,18 @@ class Settings(BaseSettings):
     retrieval_min_vector_score: float = 0.50
     retrieval_relative_vector_gap: float = 0.12
     retrieval_rerank_mode: str = "hybrid"
+
+    @property
+    def is_production(self) -> bool:
+        return self.app_env.strip().lower() == "production"
+
+    @property
+    def is_admin_auth_configured(self) -> bool:
+        return bool(self.admin_access_token.strip())
+
+    @property
+    def is_admin_auth_required(self) -> bool:
+        return self.is_production or self.is_admin_auth_configured
 
     @property
     def cors_origins_list(self) -> List[str]:

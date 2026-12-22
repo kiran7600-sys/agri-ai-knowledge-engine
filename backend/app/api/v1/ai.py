@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, Query
 
 from app.core.config import Settings, get_settings
 from app.schemas.ai import (
@@ -43,9 +43,10 @@ async def index_embeddings(
 )
 async def test_knowledge_retrieval(
     payload: RetrievalTestRequest,
+    background_tasks: BackgroundTasks,
     settings: Settings = Depends(get_settings),
 ) -> RetrievalTestResponse:
-    return await run_retrieval_test(settings, payload)
+    return await run_retrieval_test(settings, payload, background_tasks=background_tasks)
 
 
 @router.get(

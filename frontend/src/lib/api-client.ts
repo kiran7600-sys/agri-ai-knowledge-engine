@@ -27,6 +27,62 @@ const API_BASE_URL = (
   process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://127.0.0.1:8000"
 ).replace(/\/$/, "");
 
+const SESSION_TOKEN_KEY = "agri_ai_session_token";
+type UnauthorizedListener = () => void;
+const unauthorizedListeners = new Set<UnauthorizedListener>();
+
+export function getStoredSessionToken(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage.getItem(SESSION_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredSessionToken(token: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(SESSION_TOKEN_KEY, token);
+  } catch {
+    // Ignore storage quota/privacy mode errors
+  }
+}
+
+export function clearStoredSessionToken(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(SESSION_TOKEN_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+export function subscribeUnauthorized(listener: UnauthorizedListener): () => void {
+  unauthorizedListeners.add(listener);
+  return () => {
+    unauthorizedListeners.delete(listener);
+  };
+}
+
+function notifyUnauthorized(): void {
+  clearStoredSessionToken();
+  for (const listener of unauthorizedListeners) {
+    listener();
+  }
+}
+
+export interface AuthStatusResponse {
+  auth_required: boolean;
+  configured: boolean;
+}
+
+export interface LoginResponse {
+  session_token: string;
+  expires_at: number;
+  role: string;
+}
+
 export class ApiClientError extends Error {
   status: number;
   code: string;
@@ -53,17 +109,26 @@ export function getApiBaseUrl(): string {
   return API_BASE_URL;
 }
 
-async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+async function apiFetch<T>(
+  path: string,
+  init?: RequestInit,
+  options?: { skipAuthEvent?: boolean }
+): Promise<T> {
   const url = `${API_BASE_URL}${path}`;
+  const token = getStoredSessionToken();
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    ...(init?.headers as Record<string, string> | undefined),
+  };
+  if (token && !headers.Authorization) {
+    headers.Authorization = `Bearer ${token}`;
+  }
 
   let response: Response;
   try {
     response = await fetch(url, {
       ...init,
-      headers: {
-        Accept: "application/json",
-        ...init?.headers,
-      },
+      headers,
       cache: "no-store",
     });
   } catch (err) {
@@ -83,6 +148,10 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
       body = null;
     }
 
+    if (response.status === 401 && !options?.skipAuthEvent) {
+      notifyUnauthorized();
+    }
+
     throw new ApiClientError(
       body?.error?.message ?? `Backend returned HTTP ${response.status}`,
       response.status,
@@ -93,6 +162,42 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   return (await response.json()) as T;
+}
+
+export function fetchAuthStatus(): Promise<AuthStatusResponse> {
+  return apiFetch<AuthStatusResponse>("/api/v1/auth/status", undefined, {
+    skipAuthEvent: true,
+  });
+}
+
+export function loginAdmin(password: string): Promise<LoginResponse> {
+  return apiFetch<LoginResponse>(
+    "/api/v1/auth/login",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password }),
+    },
+    { skipAuthEvent: true }
+  );
+}
+
+export function verifyAdminSession(): Promise<{ authenticated: boolean; role: string }> {
+  return apiFetch<{ authenticated: boolean; role: string }>("/api/v1/auth/me", undefined, {
+    skipAuthEvent: true,
+  });
+}
+
+export async function logoutAdmin(): Promise<void> {
+  try {
+    await apiFetch<{ ok: boolean }>("/api/v1/auth/logout", { method: "POST" }, {
+      skipAuthEvent: true,
+    });
+  } catch {
+    // Clearing local session token is sufficient for stateless HMAC sessions
+  } finally {
+    clearStoredSessionToken();
+  }
 }
 
 export function fetchHealth(): Promise<HealthResponse> {

@@ -34,7 +34,7 @@ export function Header({ onOpenMobileMenu }: HeaderProps) {
       </div>
 
       <div className="flex items-center gap-2">
-        <StatusBadge label="v0.1.0 Skeleton" tone="neutral" />
+        <StatusBadge label="v0.5.0" tone="neutral" />
       </div>
     </header>
   );

@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 import logging
+import threading
 from typing import Iterator
 
 from fastapi import status
@@ -8,6 +9,10 @@ from app.core.config import Settings
 from app.core.errors import AppError
 
 logger = logging.getLogger(__name__)
+
+_pool_lock = threading.Lock()
+_db_pool = None
+_db_pool_dsn: str | None = None
 
 
 def _ensure_database_configured(settings: Settings) -> str:
@@ -23,27 +28,105 @@ def _ensure_database_configured(settings: Settings) -> str:
     return settings.database_url.strip()
 
 
+def _get_or_create_pool(dsn: str):
+    """Lazily create a shared psycopg_pool.ConnectionPool keyed by DSN."""
+    global _db_pool, _db_pool_dsn
+    with _pool_lock:
+        if _db_pool is not None and _db_pool_dsn == dsn and not _db_pool.closed:
+            return _db_pool
+
+        if _db_pool is not None:
+            try:
+                _db_pool.close()
+            except Exception:
+                pass
+            _db_pool = None
+
+        from psycopg.rows import dict_row
+        from psycopg_pool import ConnectionPool
+
+        pool = ConnectionPool(
+            conninfo=dsn,
+            min_size=1,
+            max_size=5,
+            timeout=15.0,
+            max_idle=180.0,
+            max_lifetime=1800.0,
+            reconnect_timeout=15.0,
+            kwargs={
+                "connect_timeout": 10,
+                "row_factory": dict_row,
+                "prepare_threshold": None,
+                "keepalives": 1,
+                "keepalives_idle": 30,
+                "keepalives_interval": 10,
+                "keepalives_count": 3,
+            },
+            open=True,
+        )
+        _db_pool = pool
+        _db_pool_dsn = dsn
+        logger.info("Initialized PostgreSQL connection pool (min_size=1, max_size=5)")
+        return pool
+
+
+def warmup_db_pool(settings: Settings) -> None:
+    """Best-effort pool warmup during API startup so the first query is warm."""
+    if not settings.is_database_configured:
+        return
+    try:
+        pool = _get_or_create_pool(settings.database_url.strip())
+        pool.wait(timeout=10.0)
+        logger.info("PostgreSQL connection pool warmed up")
+    except Exception as exc:
+        logger.warning("Database pool warmup skipped: %s", exc)
+
+
+def close_db_pool() -> None:
+    """Gracefully close the shared PostgreSQL connection pool on shutdown."""
+    global _db_pool, _db_pool_dsn
+    with _pool_lock:
+        if _db_pool is not None:
+            try:
+                _db_pool.close()
+            except Exception as exc:
+                logger.warning("Error closing database pool: %s", exc)
+            _db_pool = None
+            _db_pool_dsn = None
+
+
 @contextmanager
 def get_db_connection(settings: Settings) -> Iterator[object]:
-    """Open a PostgreSQL connection using psycopg with explicit error mapping."""
+    """Borrow a pooled PostgreSQL connection with explicit error mapping."""
     dsn = _ensure_database_configured(settings)
 
     try:
-        import psycopg
-        from psycopg.rows import dict_row
+        import psycopg  # noqa: F401
+        import psycopg_pool  # noqa: F401
     except ImportError as exc:
-        logger.error("psycopg driver is not installed: %s", exc)
+        logger.error("psycopg / psycopg_pool driver is not installed: %s", exc)
         raise AppError(
-            message="PostgreSQL driver (psycopg) is not installed in the backend environment.",
+            message="PostgreSQL driver (psycopg/psycopg_pool) is not installed in the backend environment.",
             code="DATABASE_DRIVER_MISSING",
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         ) from exc
 
+    try:
+        pool = _get_or_create_pool(dsn)
+    except Exception as exc:
+        logger.exception("Failed to initialize database pool: %s", exc)
+        raise AppError(
+            message="Database operation failed. Check backend logs and DATABASE_URL configuration.",
+            code="DATABASE_ERROR",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+        ) from exc
+
     conn = None
     try:
-        conn = psycopg.connect(dsn, connect_timeout=25, row_factory=dict_row)
-        yield conn
-        conn.commit()
+        with pool.connection(timeout=15.0) as conn:
+            yield conn
+            if not conn.closed:
+                conn.commit()
     except AppError:
         if conn is not None and not conn.closed:
             try:
@@ -63,12 +146,6 @@ def get_db_connection(settings: Settings) -> Iterator[object]:
             code="DATABASE_ERROR",
             status_code=status.HTTP_502_BAD_GATEWAY,
         ) from exc
-    finally:
-        if conn is not None and not conn.closed:
-            try:
-                conn.close()
-            except Exception:
-                pass
 
 
 def check_database_connectivity(settings: Settings) -> tuple[bool, str]:

@@ -241,52 +241,51 @@ class RetrievalRepository:
                 add_rows(list(cur.fetchall()), tier_weight=0.6)
 
             # Tier 3: Typo-tolerant pg_trgm fallback (ONLY when Tier 1 & Tier 2 return 0 rows; max score < 1.0)
+            # Uses MATERIALIZED unnest so word_similarity is evaluated strictly ONCE per (row, term)
+            # instead of twice in duplicated SELECT expressions.
             fuzzy_terms = [t for t in terms if len(t) >= 4]
             if not ordered_results and fuzzy_terms:
-                sim_exprs = [
-                    "GREATEST("
-                    "extensions.word_similarity(%s, k.content), "
-                    "CASE WHEN k.content ILIKE %s OR COALESCE(k.title, '') ILIKE %s OR COALESCE(k.section_heading, '') ILIKE %s THEN 1.0 ELSE 0.0 END"
-                    ")"
-                    for _ in fuzzy_terms
-                ]
-                hit_exprs = [f"(({expr}) >= %s)::int" for expr in sim_exprs]
-                total_sim_sql = " + ".join(sim_exprs)
-                total_hits_sql = " + ".join(hit_exprs)
                 # Require stronger evidence on multi-word queries to keep unrelated queries at 0
                 min_fuzzy_hits = 2 if len(fuzzy_terms) >= 3 else 1
 
                 cur.execute(
                     f"""
-                    WITH scored AS (
-                        SELECT {self._base_search_select()},
-                               ({total_hits_sql}) AS fuzzy_hits,
-                               (({total_sim_sql}) / %s::float8)::float8 AS avg_sim
+                    WITH term_scores AS MATERIALIZED (
+                        SELECT
+                            k.id,
+                            CASE
+                                WHEN k.content ILIKE ('%%' || t.term || '%%')
+                                  OR COALESCE(k.title, '') ILIKE ('%%' || t.term || '%%')
+                                  OR COALESCE(k.section_heading, '') ILIKE ('%%' || t.term || '%%')
+                                THEN 1.0::float8
+                                ELSE extensions.word_similarity(t.term, k.content)::float8
+                            END AS sim
                         FROM public.knowledge_records k
-                        JOIN public.source_documents d ON d.id = k.source_document_id
+                        CROSS JOIN unnest(%s::text[]) AS t(term)
                         WHERE {status_clause}
+                    ),
+                    agg AS (
+                        SELECT
+                            id,
+                            COUNT(*) FILTER (WHERE sim >= %s)::int AS fuzzy_hits,
+                            (SUM(sim) / %s::float8)::float8 AS avg_sim
+                        FROM term_scores
+                        GROUP BY id
+                        HAVING COUNT(*) FILTER (WHERE sim >= %s) >= %s
                     )
-                    SELECT knowledge_record_id, source_document_id, source_title, source_file_name,
-                           record_type, title, section_heading, content, page_start, page_end, review_status,
-                           avg_sim AS raw_score
-                    FROM scored
-                    WHERE fuzzy_hits >= %s
-                    ORDER BY fuzzy_hits DESC, avg_sim DESC, page_start ASC NULLS LAST
+                    SELECT {self._base_search_select()},
+                           a.avg_sim AS raw_score
+                    FROM agg a
+                    JOIN public.knowledge_records k ON k.id = a.id
+                    JOIN public.source_documents d ON d.id = k.source_document_id
+                    ORDER BY a.fuzzy_hits DESC, a.avg_sim DESC, k.page_start ASC NULLS LAST
                     LIMIT %s
                     """,
-                    # Note CTE column order: total_hits_sql params come first, then total_sim_sql params
                     (
-                        *[
-                            p
-                            for t in fuzzy_terms
-                            for p in (t, f"%{t}%", f"%{t}%", f"%{t}%", _FUZZY_SIM_THRESHOLD)
-                        ],
-                        *[
-                            p
-                            for t in fuzzy_terms
-                            for p in (t, f"%{t}%", f"%{t}%", f"%{t}%")
-                        ],
+                        fuzzy_terms,
+                        _FUZZY_SIM_THRESHOLD,
                         len(fuzzy_terms),
+                        _FUZZY_SIM_THRESHOLD,
                         min_fuzzy_hits,
                         limit,
                     ),

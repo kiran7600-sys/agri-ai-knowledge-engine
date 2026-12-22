@@ -2,7 +2,8 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Sprout, X } from "lucide-react";
+import { LogOut, Sprout, X } from "lucide-react";
+import { useAdminAuth } from "@/components/auth/AdminAuthGate";
 import { NAVIGATION_ITEMS } from "@/config/navigation";
 
 interface SidebarProps {
@@ -12,6 +13,7 @@ interface SidebarProps {
 
 export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
   const pathname = usePathname();
+  const { authRequired, signOut } = useAdminAuth();
 
   const content = (
     <div className="flex h-full flex-col border-r border-slate-200 bg-white">
@@ -65,10 +67,25 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
       </nav>
 
       <div className="border-t border-slate-200 px-4 py-3">
-        <p className="text-xs font-medium text-slate-700">Step 1 Foundation</p>
-        <p className="mt-0.5 text-[11px] text-slate-500">
-          Knowledge Management &amp; Processing Admin
-        </p>
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <p className="text-xs font-medium text-slate-700">Knowledge Admin</p>
+            <p className="mt-0.5 truncate text-[11px] text-slate-500">
+              Agri AI Processing &amp; QA
+            </p>
+          </div>
+          {authRequired ? (
+            <button
+              type="button"
+              onClick={() => void signOut()}
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-600 transition-colors hover:border-orange-200 hover:bg-orange-50 hover:text-orange-700"
+              title="Sign out"
+            >
+              <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+              Sign out
+            </button>
+          ) : null}
+        </div>
       </div>
     </div>
   );
