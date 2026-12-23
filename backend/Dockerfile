@@ -21,12 +21,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-COPY requirements.txt .
+COPY requirements.txt requirements-docling.txt ./
 
 # Install CPU-only PyTorch first to keep the container image lean (avoids multi-GB CUDA wheels)
 RUN pip install --upgrade pip \
     && pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision \
-    && pip install -r requirements.txt
+    && pip install -r requirements.txt -r requirements-docling.txt
 
 COPY app ./app
 
