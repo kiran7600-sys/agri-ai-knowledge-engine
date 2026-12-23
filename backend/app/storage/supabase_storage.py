@@ -1,13 +1,22 @@
+import asyncio
 import logging
+import random
 from typing import Any
 
 import httpx
 from fastapi import status
 
+from app.ai.providers import get_http_client
 from app.core.config import Settings
 from app.core.errors import AppError
 
 logger = logging.getLogger(__name__)
+
+_UPLOAD_TIMEOUT = httpx.Timeout(connect=15.0, read=120.0, write=180.0, pool=15.0)
+_INFO_TIMEOUT = httpx.Timeout(connect=10.0, read=15.0, write=10.0, pool=10.0)
+_DOWNLOAD_TIMEOUT = httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0)
+_DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=25.0, write=15.0, pool=10.0)
+_UPLOAD_MAX_RETRIES = 2
 
 
 class SupabaseStorageClient:
@@ -46,13 +55,42 @@ class SupabaseStorageClient:
             headers.update(extra)
         return headers
 
+    async def _object_exists_with_size(
+        self,
+        object_path: str,
+        *,
+        expected_size: int,
+    ) -> bool:
+        """Check whether Supabase Storage already persisted this exact object (post-error reconciliation)."""
+        url = f"{self._base_url}/storage/v1/object/info/authenticated/{self._bucket}/{object_path}"
+        client = get_http_client()
+        try:
+            response = await client.get(url, headers=self._auth_headers(), timeout=_INFO_TIMEOUT)
+        except httpx.HTTPError as exc:
+            logger.warning("Storage object reconciliation check failed for %s: %s", object_path, exc)
+            return False
+
+        if response.status_code != 200:
+            return False
+
+        try:
+            data: dict[str, Any] = response.json()
+            stored_size = data.get("size")
+            if stored_size is None:
+                stored_size = (data.get("metadata") or {}).get("size")
+            if stored_size is not None and int(stored_size) == expected_size:
+                return True
+        except (TypeError, ValueError, KeyError):
+            return False
+        return False
+
     async def upload_immutable_object(
         self,
         object_path: str,
         content: bytes,
         content_type: str,
     ) -> None:
-        """Upload an original document without overwriting any existing object."""
+        """Upload an original document immutably with timeout tuning, reconciliation, and bounded retry."""
         self._ensure_configured()
         url = f"{self._base_url}/storage/v1/object/{self._bucket}/{object_path}"
         headers = self._auth_headers(
@@ -61,19 +99,74 @@ class SupabaseStorageClient:
                 "x-upsert": "false",
             }
         )
+        client = get_http_client()
+        expected_size = len(content)
+        last_exc: httpx.HTTPError | None = None
 
-        try:
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                response = await client.post(url, content=content, headers=headers)
-        except httpx.HTTPError as exc:
-            logger.exception("Supabase Storage upload network error: %s", exc)
-            raise AppError(
-                message="Failed to reach Supabase Storage during upload.",
-                code="STORAGE_NETWORK_ERROR",
-                status_code=status.HTTP_502_BAD_GATEWAY,
-            ) from exc
+        for attempt in range(_UPLOAD_MAX_RETRIES + 1):
+            try:
+                response = await client.post(
+                    url,
+                    content=content,
+                    headers=headers,
+                    timeout=_UPLOAD_TIMEOUT,
+                )
+            except httpx.HTTPError as exc:
+                last_exc = exc
+                logger.warning(
+                    "Supabase Storage upload error (attempt %d/%d, %s): %s",
+                    attempt + 1,
+                    _UPLOAD_MAX_RETRIES + 1,
+                    type(exc).__name__,
+                    exc,
+                )
+                # Reconcile before retrying: Supabase may have already saved the object even if
+                # response headers dropped mid-flight (prevents false 502s and orphaned files).
+                if await self._object_exists_with_size(object_path, expected_size=expected_size):
+                    logger.info(
+                        "Reconciled upload success for %s (%d bytes) after %s",
+                        object_path,
+                        expected_size,
+                        type(exc).__name__,
+                    )
+                    return
 
-        if response.status_code not in (200, 201):
+                if attempt < _UPLOAD_MAX_RETRIES:
+                    is_dns = "getaddrinfo" in str(exc).lower()
+                    base_delay = 3.0 if is_dns else 1.0
+                    delay = (base_delay * (attempt + 1)) + random.uniform(0.0, 0.5)
+                    logger.info("Retrying Supabase Storage upload for %s in %.2fs", object_path, delay)
+                    await asyncio.sleep(delay)
+                    continue
+                break
+
+            if response.status_code in (200, 201):
+                return
+
+            # If a retry raced with an earlier attempt that succeeded server-side, verify size and accept.
+            if attempt > 0 and response.status_code in (400, 409):
+                if await self._object_exists_with_size(object_path, expected_size=expected_size):
+                    logger.info(
+                        "Reconciled upload conflict (%s) for %s (%d bytes) on retry %d",
+                        response.status_code,
+                        object_path,
+                        expected_size,
+                        attempt + 1,
+                    )
+                    return
+
+            if response.status_code >= 500 and attempt < _UPLOAD_MAX_RETRIES:
+                delay = (1.0 * (attempt + 1)) + random.uniform(0.0, 0.5)
+                logger.warning(
+                    "Supabase Storage returned HTTP %s (attempt %d/%d); retrying in %.2fs",
+                    response.status_code,
+                    attempt + 1,
+                    _UPLOAD_MAX_RETRIES + 1,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                continue
+
             logger.error(
                 "Supabase Storage upload failed [%s]: %s",
                 response.status_code,
@@ -88,19 +181,42 @@ class SupabaseStorageClient:
                 status_code=status.HTTP_502_BAD_GATEWAY,
             )
 
+        logger.error("Supabase Storage upload exhausted retries (%s): %s", type(last_exc).__name__, last_exc)
+        if isinstance(last_exc, httpx.TimeoutException):
+            user_message = (
+                "Timed out while uploading the file to Supabase Storage. "
+                "Please check your network speed and try again."
+            )
+        elif "getaddrinfo" in str(last_exc).lower():
+            user_message = (
+                "Lost internet/DNS connection to Supabase Storage during upload. "
+                "Check your Wi-Fi/hotspot stability (or upload from the cloud-deployed backend) and try again."
+            )
+        else:
+            user_message = (
+                "Network connection dropped while uploading the file to Supabase Storage. "
+                "Please try again."
+            )
+        raise AppError(
+            message=user_message,
+            code="STORAGE_NETWORK_ERROR",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+        ) from last_exc
+
     async def delete_object(self, object_path: str) -> None:
-        """Remove an object (used only for rollback when a DB insert fails)."""
+        """Remove an object (used for rollback when a DB insert fails or explicit cleanup)."""
         self._ensure_configured()
         url = f"{self._base_url}/storage/v1/object/{self._bucket}"
         headers = self._auth_headers({"Content-Type": "application/json"})
+        client = get_http_client()
 
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            response = await client.request(
-                "DELETE",
-                url,
-                headers=headers,
-                json={"prefixes": [object_path]},
-            )
+        response = await client.request(
+            "DELETE",
+            url,
+            headers=headers,
+            json={"prefixes": [object_path]},
+            timeout=_DEFAULT_TIMEOUT,
+        )
         if response.status_code not in (200, 204):
             logger.error(
                 "Rollback delete failed for %s [%s]: %s",
@@ -114,10 +230,10 @@ class SupabaseStorageClient:
         self._ensure_configured()
         url = f"{self._base_url}/storage/v1/object/authenticated/{self._bucket}/{object_path}"
         headers = self._auth_headers()
+        client = get_http_client()
 
         try:
-            async with httpx.AsyncClient(timeout=120.0) as client:
-                response = await client.get(url, headers=headers)
+            response = await client.get(url, headers=headers, timeout=_DOWNLOAD_TIMEOUT)
         except httpx.HTTPError as exc:
             logger.exception("Supabase Storage download network error: %s", exc)
             raise AppError(
@@ -152,14 +268,15 @@ class SupabaseStorageClient:
         self._ensure_configured()
         url = f"{self._base_url}/storage/v1/object/sign/{self._bucket}/{object_path}"
         headers = self._auth_headers({"Content-Type": "application/json"})
+        client = get_http_client()
 
         try:
-            async with httpx.AsyncClient(timeout=20.0) as client:
-                response = await client.post(
-                    url,
-                    headers=headers,
-                    json={"expiresIn": expires_in_seconds},
-                )
+            response = await client.post(
+                url,
+                headers=headers,
+                json={"expiresIn": expires_in_seconds},
+                timeout=_DEFAULT_TIMEOUT,
+            )
         except httpx.HTTPError as exc:
             logger.exception("Supabase Storage signed URL network error: %s", exc)
             raise AppError(
@@ -210,9 +327,9 @@ class SupabaseStorageClient:
             )
 
         url = f"{self._base_url}/storage/v1/bucket/{self._bucket}"
+        client = get_http_client()
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                response = await client.get(url, headers=self._auth_headers())
+            response = await client.get(url, headers=self._auth_headers(), timeout=_INFO_TIMEOUT)
         except httpx.HTTPError as exc:
             logger.warning("Storage connectivity check failed: %s", exc)
             return False, f"Network error reaching Supabase Storage: {type(exc).__name__}."
