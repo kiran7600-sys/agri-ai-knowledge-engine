@@ -115,6 +115,39 @@ export interface SignedDownloadUrlResponse {
   expires_in_seconds: number;
 }
 
+export interface SignedUploadUrlPayload {
+  file_name: string;
+  file_size_bytes: number;
+  mime_type?: string | null;
+  sha256_hash: string;
+}
+
+export interface SignedUploadUrlResponse {
+  document_id: string;
+  storage_bucket: string;
+  storage_path: string;
+  upload_url: string;
+  mime_type: string;
+  file_name: string;
+}
+
+export interface RegisterUploadedDocumentPayload {
+  document_id: string;
+  storage_path: string;
+  file_name: string;
+  file_size_bytes: number;
+  mime_type?: string | null;
+  sha256_hash: string;
+  title: string;
+  document_type: DocumentType;
+  author?: string | null;
+  publisher?: string | null;
+  publication_year?: number | null;
+  edition?: string | null;
+  language: string;
+  description?: string | null;
+}
+
 export interface ApiErrorBody {
   error?: {
     code?: string;

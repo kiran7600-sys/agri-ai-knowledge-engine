@@ -6,7 +6,7 @@ import { AlertCircle, CheckCircle2, FileUp, Info, Upload } from "lucide-react";
 import {
   ApiClientError,
   fetchSystemInfo,
-  uploadSourceDocument,
+  uploadDocumentDirect,
 } from "@/lib/api-client";
 import {
   DOCUMENT_TYPE_LABELS,
@@ -35,6 +35,7 @@ export default function DocumentUploadPage() {
   const [description, setDescription] = useState("");
 
   const [submitting, setSubmitting] = useState(false);
+  const [uploadStage, setUploadStage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [uploadedDoc, setUploadedDoc] = useState<SourceDocument | null>(null);
 
@@ -85,20 +86,24 @@ export default function DocumentUploadPage() {
       return;
     }
 
-    const formData = new FormData();
-    formData.append("file", file);
-    formData.append("title", title.trim());
-    formData.append("document_type", documentType);
-    formData.append("language", language.trim() || "en");
-    if (author.trim()) formData.append("author", author.trim());
-    if (publisher.trim()) formData.append("publisher", publisher.trim());
-    if (publicationYear.trim()) formData.append("publication_year", publicationYear.trim());
-    if (edition.trim()) formData.append("edition", edition.trim());
-    if (description.trim()) formData.append("description", description.trim());
-
     setSubmitting(true);
+    setUploadStage("Preparing upload...");
     try {
-      const created = await uploadSourceDocument(formData);
+      const parsedYear = publicationYear.trim() ? Number(publicationYear.trim()) : null;
+      const created = await uploadDocumentDirect(
+        file,
+        {
+          title: title.trim(),
+          document_type: documentType,
+          language: language.trim() || "en",
+          author: author.trim() || null,
+          publisher: publisher.trim() || null,
+          publication_year: parsedYear && Number.isFinite(parsedYear) ? parsedYear : null,
+          edition: edition.trim() || null,
+          description: description.trim() || null,
+        },
+        setUploadStage
+      );
       setUploadedDoc(created);
       setFile(null);
       setTitle("");
@@ -115,6 +120,7 @@ export default function DocumentUploadPage() {
       }
     } finally {
       setSubmitting(false);
+      setUploadStage(null);
     }
   }
 
@@ -347,7 +353,7 @@ export default function DocumentUploadPage() {
             className="inline-flex items-center justify-center gap-2 rounded-lg bg-orange-600 px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-orange-700 disabled:cursor-not-allowed disabled:opacity-60"
           >
             <Upload className="h-4 w-4" aria-hidden="true" />
-            {submitting ? "Uploading..." : "Upload Document"}
+            {submitting ? (uploadStage ?? "Uploading...") : "Upload Document"}
           </button>
         </div>
       </form>

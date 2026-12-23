@@ -5,22 +5,52 @@ from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Query, Uplo
 from app.core.config import Settings, get_settings
 from app.models.documents import DocumentStatus, DocumentType
 from app.schemas.documents import (
+    RegisterUploadedDocumentRequest,
     SignedDownloadUrlResponse,
+    SignedUploadUrlRequest,
+    SignedUploadUrlResponse,
     SourceDocumentListResponse,
     SourceDocumentResponse,
     SourceDocumentUpdateRequest,
 )
 from app.schemas.processing import ProcessingJobResponse
 from app.services.document_service import (
+    create_direct_upload_url,
     get_signed_download_url,
     get_source_document,
     list_source_documents,
+    register_uploaded_document,
     update_source_document_metadata,
     upload_source_document,
 )
 from app.services.processing_service import enqueue_document_processing
 
 router = APIRouter(prefix="/documents", tags=["Source Documents"])
+
+
+@router.post(
+    "/upload-url",
+    response_model=SignedUploadUrlResponse,
+    summary="Issue a short-lived signed URL for direct browser-to-Supabase upload (bypasses 4.5 MB proxy limits)",
+)
+async def request_upload_url(
+    payload: SignedUploadUrlRequest,
+    settings: Settings = Depends(get_settings),
+) -> SignedUploadUrlResponse:
+    return await create_direct_upload_url(settings, payload)
+
+
+@router.post(
+    "/register",
+    response_model=SourceDocumentResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Verify a directly uploaded object in Supabase Storage and register its source metadata",
+)
+async def register_document(
+    payload: RegisterUploadedDocumentRequest,
+    settings: Settings = Depends(get_settings),
+) -> SourceDocumentResponse:
+    return await register_uploaded_document(settings, payload)
 
 
 @router.post(

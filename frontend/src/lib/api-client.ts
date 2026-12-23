@@ -12,10 +12,13 @@ import type {
   ProcessingJob,
   ProcessingJobDetail,
   ProcessingJobListResponse,
+  RegisterUploadedDocumentPayload,
   RetrievalTestLogListResponse,
   RetrievalTestRequest,
   RetrievalTestResponse,
   SignedDownloadUrlResponse,
+  SignedUploadUrlPayload,
+  SignedUploadUrlResponse,
   SourceDocument,
   SourceDocumentListResponse,
   SourceDocumentUpdatePayload,
@@ -220,6 +223,97 @@ export function uploadSourceDocument(formData: FormData): Promise<SourceDocument
   return apiFetch<SourceDocument>("/api/v1/documents/upload", {
     method: "POST",
     body: formData,
+  });
+}
+
+async function computeFileSha256Hex(file: File): Promise<string> {
+  const buffer = await file.arrayBuffer();
+  const digest = await crypto.subtle.digest("SHA-256", buffer);
+  const bytes = new Uint8Array(digest);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export function requestSignedUploadUrl(
+  payload: SignedUploadUrlPayload
+): Promise<SignedUploadUrlResponse> {
+  return apiFetch<SignedUploadUrlResponse>("/api/v1/documents/upload-url", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function registerUploadedDocument(
+  payload: RegisterUploadedDocumentPayload
+): Promise<SourceDocument> {
+  return apiFetch<SourceDocument>("/api/v1/documents/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function uploadDocumentDirect(
+  file: File,
+  metadata: {
+    title: string;
+    document_type: RegisterUploadedDocumentPayload["document_type"];
+    language: string;
+    author?: string | null;
+    publisher?: string | null;
+    publication_year?: number | null;
+    edition?: string | null;
+    description?: string | null;
+  },
+  onStage?: (stageLabel: string) => void
+): Promise<SourceDocument> {
+  onStage?.("Checking file...");
+  const sha256Hash = await computeFileSha256Hex(file);
+
+  onStage?.("Preparing secure upload...");
+  const signed = await requestSignedUploadUrl({
+    file_name: file.name,
+    file_size_bytes: file.size,
+    mime_type: file.type || null,
+    sha256_hash: sha256Hash,
+  });
+
+  onStage?.("Uploading to storage...");
+  let putResponse: Response;
+  try {
+    putResponse = await fetch(signed.upload_url, {
+      method: "PUT",
+      headers: {
+        "Content-Type": signed.mime_type,
+      },
+      body: file,
+    });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : "Network error";
+    throw new ApiClientError(
+      `Direct upload to Supabase Storage failed (${reason}). Check your connection and try again.`,
+      0,
+      "STORAGE_UPLOAD_NETWORK_ERROR"
+    );
+  }
+
+  if (!putResponse.ok) {
+    throw new ApiClientError(
+      `Supabase Storage rejected the direct upload (HTTP ${putResponse.status}).`,
+      putResponse.status,
+      "STORAGE_UPLOAD_FAILED"
+    );
+  }
+
+  onStage?.("Registering document...");
+  return registerUploadedDocument({
+    document_id: signed.document_id,
+    storage_path: signed.storage_path,
+    file_name: signed.file_name,
+    file_size_bytes: file.size,
+    mime_type: signed.mime_type,
+    sha256_hash: sha256Hash,
+    ...metadata,
   });
 }
 

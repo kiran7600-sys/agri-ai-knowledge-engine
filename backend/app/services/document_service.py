@@ -15,7 +15,10 @@ from app.core.errors import AppError
 from app.models.documents import DocumentType, SourceDocumentRecord
 from app.repositories.source_document_repository import SourceDocumentRepository
 from app.schemas.documents import (
+    RegisterUploadedDocumentRequest,
     SignedDownloadUrlResponse,
+    SignedUploadUrlRequest,
+    SignedUploadUrlResponse,
     SourceDocumentListResponse,
     SourceDocumentResponse,
     SourceDocumentUpdateRequest,
@@ -61,7 +64,7 @@ def _resolve_mime_type(filename: str, uploaded_content_type: str | None) -> str:
     return guessed or "application/octet-stream"
 
 
-def _validate_upload(settings: Settings, filename: str, content: bytes) -> str:
+def _validate_upload_metadata(settings: Settings, filename: str, file_size_bytes: int) -> str:
     ext = Path(filename).suffix.lower()
     allowed = settings.allowed_extensions_set
     if ext not in allowed:
@@ -70,19 +73,154 @@ def _validate_upload(settings: Settings, filename: str, content: bytes) -> str:
             code="UNSUPPORTED_FILE_TYPE",
             status_code=status.HTTP_400_BAD_REQUEST,
         )
-    if not content:
+    if file_size_bytes <= 0:
         raise AppError(
             message="Uploaded file is empty.",
             code="EMPTY_FILE",
             status_code=status.HTTP_400_BAD_REQUEST,
         )
-    if len(content) > settings.max_upload_size_bytes:
+    if file_size_bytes > settings.max_upload_size_bytes:
         raise AppError(
             message=f"File exceeds the maximum allowed size of {settings.max_upload_size_mb} MB.",
             code="FILE_TOO_LARGE",
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
         )
     return ext
+
+
+def _validate_upload(settings: Settings, filename: str, content: bytes) -> str:
+    return _validate_upload_metadata(settings, filename, len(content))
+
+
+async def create_direct_upload_url(
+    settings: Settings,
+    payload: SignedUploadUrlRequest,
+) -> SignedUploadUrlResponse:
+    """Validate metadata & SHA-256 duplicate check, then issue a Supabase signed upload URL."""
+    original_name = Path(payload.file_name).name
+    _validate_upload_metadata(settings, original_name, payload.file_size_bytes)
+    sha256_hash = payload.sha256_hash.lower()
+    mime_type = _resolve_mime_type(original_name, payload.mime_type)
+
+    with get_db_connection(settings) as conn:
+        repo = SourceDocumentRepository(conn)
+        existing = repo.find_by_sha256(sha256_hash)
+        if existing is not None:
+            raise AppError(
+                message=(
+                    f"This exact file has already been uploaded as '{existing.title}' "
+                    f"(ID: {existing.id})."
+                ),
+                code="DUPLICATE_DOCUMENT",
+                status_code=status.HTTP_409_CONFLICT,
+                details={"existing_document_id": str(existing.id), "existing_title": existing.title},
+            )
+
+    document_id = uuid4()
+    now = datetime.now(timezone.utc)
+    safe_name = _sanitize_filename(original_name)
+    storage_path = f"originals/{now.year:04d}/{now.month:02d}/{document_id}/{safe_name}"
+
+    storage_client = SupabaseStorageClient(settings)
+    upload_url = await storage_client.create_signed_upload_url(storage_path)
+
+    return SignedUploadUrlResponse(
+        document_id=document_id,
+        storage_bucket=storage_client.bucket,
+        storage_path=storage_path,
+        upload_url=upload_url,
+        mime_type=mime_type,
+        file_name=original_name,
+    )
+
+
+async def register_uploaded_document(
+    settings: Settings,
+    payload: RegisterUploadedDocumentRequest,
+) -> SourceDocumentResponse:
+    """Verify a directly uploaded object in Supabase Storage and register its metadata row."""
+    original_name = Path(payload.file_name).name
+    _validate_upload_metadata(settings, original_name, payload.file_size_bytes)
+
+    normalized_title = payload.title.strip()
+    if not normalized_title:
+        raise AppError(
+            message="Document title is required.",
+            code="VALIDATION_ERROR",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+
+    expected_token = f"/{payload.document_id}/"
+    if (
+        not payload.storage_path.startswith("originals/")
+        or ".." in payload.storage_path
+        or expected_token not in payload.storage_path
+    ):
+        raise AppError(
+            message="Invalid storage path for this document ID.",
+            code="INVALID_STORAGE_PATH",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+
+    sha256_hash = payload.sha256_hash.lower()
+    mime_type = _resolve_mime_type(original_name, payload.mime_type)
+    storage_client = SupabaseStorageClient(settings)
+
+    exists = await storage_client._object_exists_with_size(
+        payload.storage_path,
+        expected_size=payload.file_size_bytes,
+    )
+    if not exists:
+        raise AppError(
+            message=(
+                "Uploaded file could not be verified in Supabase Storage. "
+                "Please retry the upload."
+            ),
+            code="STORAGE_OBJECT_NOT_FOUND",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+
+    with get_db_connection(settings) as conn:
+        repo = SourceDocumentRepository(conn)
+        existing = repo.find_by_sha256(sha256_hash)
+        if existing is not None:
+            raise AppError(
+                message=(
+                    f"This exact file has already been uploaded as '{existing.title}' "
+                    f"(ID: {existing.id})."
+                ),
+                code="DUPLICATE_DOCUMENT",
+                status_code=status.HTTP_409_CONFLICT,
+                details={"existing_document_id": str(existing.id), "existing_title": existing.title},
+            )
+        record = repo.create(
+            document_id=payload.document_id,
+            title=normalized_title,
+            author=payload.author.strip() if payload.author and payload.author.strip() else None,
+            publisher=payload.publisher.strip() if payload.publisher and payload.publisher.strip() else None,
+            publication_year=payload.publication_year,
+            edition=payload.edition.strip() if payload.edition and payload.edition.strip() else None,
+            document_type=payload.document_type,
+            language=(payload.language or "en").strip().lower(),
+            description=payload.description.strip() if payload.description and payload.description.strip() else None,
+            file_name=original_name,
+            mime_type=mime_type,
+            file_size_bytes=payload.file_size_bytes,
+            sha256_hash=sha256_hash,
+            storage_bucket=storage_client.bucket,
+            storage_path=payload.storage_path,
+            metadata_json={"original_content_type": payload.mime_type, "upload_mode": "direct_signed_url"},
+        )
+
+    logger.info(
+        "Registered directly uploaded document %s (%s, %d bytes) -> %s/%s",
+        record.id,
+        record.file_name,
+        record.file_size_bytes,
+        record.storage_bucket,
+        record.storage_path,
+    )
+    return _to_response(record)
 
 
 async def upload_source_document(

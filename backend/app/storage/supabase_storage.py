@@ -259,6 +259,57 @@ class SupabaseStorageClient:
             )
         return response.content
 
+    async def create_signed_upload_url(self, object_path: str) -> str:
+        """Create a short-lived signed upload URL so browsers can upload directly to Supabase Storage."""
+        self._ensure_configured()
+        url = f"{self._base_url}/storage/v1/object/upload/sign/{self._bucket}/{object_path}"
+        headers = self._auth_headers(
+            {
+                "Content-Type": "application/json",
+                "x-upsert": "false",
+            }
+        )
+        client = get_http_client()
+
+        try:
+            response = await client.post(url, headers=headers, json={}, timeout=_DEFAULT_TIMEOUT)
+        except httpx.HTTPError as exc:
+            logger.exception("Supabase Storage signed upload URL network error: %s", exc)
+            raise AppError(
+                message="Failed to reach Supabase Storage to prepare direct upload.",
+                code="STORAGE_NETWORK_ERROR",
+                status_code=status.HTTP_502_BAD_GATEWAY,
+            ) from exc
+
+        if response.status_code != 200:
+            logger.error(
+                "Supabase Storage upload sign failed [%s]: %s",
+                response.status_code,
+                response.text[:500],
+            )
+            raise AppError(
+                message=f"Failed to create signed upload URL (HTTP {response.status_code}).",
+                code="STORAGE_UPLOAD_SIGN_FAILED",
+                status_code=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        payload: dict[str, Any] = response.json()
+        signed_path = payload.get("url") or payload.get("signedURL") or payload.get("signedUrl")
+        if not signed_path:
+            raise AppError(
+                message="Supabase Storage did not return a signed upload URL.",
+                code="STORAGE_SIGN_INVALID_RESPONSE",
+                status_code=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        if signed_path.startswith("http"):
+            return signed_path
+        if signed_path.startswith("/storage/v1"):
+            return f"{self._base_url}{signed_path}"
+        if not signed_path.startswith("/"):
+            signed_path = f"/{signed_path}"
+        return f"{self._base_url}/storage/v1{signed_path}"
+
     async def create_signed_download_url(
         self,
         object_path: str,
