@@ -65,8 +65,8 @@ class KnowledgeRepository:
                 (source_document_id,),
             )
 
-            for p in pages:
-                cur.execute(
+            if pages:
+                cur.executemany(
                     """
                     INSERT INTO public.document_pages (
                         source_document_id, page_number, ocr_applied,
@@ -74,18 +74,21 @@ class KnowledgeRepository:
                     )
                     VALUES (%s, %s, %s, %s, %s, %s)
                     """,
-                    (
-                        source_document_id,
-                        p.page_number,
-                        p.ocr_applied,
-                        p.has_tables,
-                        p.has_images,
-                        p.extracted_text_length,
-                    ),
+                    [
+                        (
+                            source_document_id,
+                            p.page_number,
+                            p.ocr_applied,
+                            p.has_tables,
+                            p.has_images,
+                            p.extracted_text_length,
+                        )
+                        for p in pages
+                    ],
                 )
 
-            for draft in drafts:
-                cur.execute(
+            if drafts:
+                cur.executemany(
                     """
                     INSERT INTO public.knowledge_records (
                         source_document_id, processing_job_id, record_type,
@@ -94,18 +97,21 @@ class KnowledgeRepository:
                     )
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', 1)
                     """,
-                    (
-                        source_document_id,
-                        processing_job_id,
-                        draft.record_type,
-                        draft.title,
-                        draft.content,
-                        Jsonb(draft.structured_json) if draft.structured_json is not None else None,
-                        draft.page_start,
-                        draft.page_end,
-                        draft.section_heading,
-                        Jsonb(draft.bounding_box_json) if draft.bounding_box_json is not None else None,
-                    ),
+                    [
+                        (
+                            source_document_id,
+                            processing_job_id,
+                            draft.record_type,
+                            draft.title,
+                            draft.content,
+                            Jsonb(draft.structured_json) if draft.structured_json is not None else None,
+                            draft.page_start,
+                            draft.page_end,
+                            draft.section_heading,
+                            Jsonb(draft.bounding_box_json) if draft.bounding_box_json is not None else None,
+                        )
+                        for draft in drafts
+                    ],
                 )
         return len(drafts)
 

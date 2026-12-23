@@ -7,11 +7,12 @@ from pathlib import Path
 import re
 from typing import Any
 
+from app.pipeline.pymupdf_parser import is_pymupdf_available, parse_pdf_with_pymupdf
 from app.pipeline.types import PageSummary, ParsedDocument, ParsedElement
 
 logger = logging.getLogger(__name__)
 
-PIPELINE_VERSION = "docling-v1"
+PIPELINE_VERSION = "pymupdf+docling-v1"
 _PLAIN_TEXT_EXTENSIONS = {".txt", ".md"}
 _NUMBERED_HEADING_RE = re.compile(r"^\d+(?:\.\d+)*\.?\s+[A-Z][^\n]{2,110}$")
 
@@ -172,17 +173,55 @@ def _parse_csv(file_path: Path) -> ParsedDocument:
 
 
 def parse_document_file(file_path: Path, original_ext: str) -> ParsedDocument:
-    """Parse an agricultural document using Docling (or deterministic text/CSV parsers)."""
+    """Parse an agricultural document using PyMuPDF (fast text PDFs) or Docling (OCR/complex)."""
     ext = original_ext.lower()
     if ext in _PLAIN_TEXT_EXTENSIONS:
         return _parse_plain_text(file_path)
     if ext == ".csv":
         return _parse_csv(file_path)
 
+    # Primary fast path for PDFs: PyMuPDF preserves exact page numbers, headings, paragraphs & tables
+    # without loading PyTorch or downloading multi-GB OCR models.
+    if ext == ".pdf" and is_pymupdf_available():
+        mu_result = parse_pdf_with_pymupdf(file_path)
+        if not mu_result.needs_ocr_fallback:
+            if mu_result.low_text_pages:
+                sample = mu_result.low_text_pages[:15]
+                logger.info(
+                    "PyMuPDF parsed '%s' (%d pages, %d chars; %d low-text/image page(s) e.g. %s)",
+                    file_path.name,
+                    mu_result.document.page_count,
+                    mu_result.total_extracted_chars,
+                    len(mu_result.low_text_pages),
+                    sample,
+                )
+            else:
+                logger.info(
+                    "PyMuPDF parsed '%s' cleanly (%d pages, %d chars)",
+                    file_path.name,
+                    mu_result.document.page_count,
+                    mu_result.total_extracted_chars,
+                )
+            return mu_result.document
+
+        logger.warning(
+            "PDF '%s' appears scanned or image-only (%d/%d low-text pages, %d total chars). "
+            "Falling back to Docling OCR.",
+            file_path.name,
+            len(mu_result.low_text_pages),
+            mu_result.document.page_count,
+            mu_result.total_extracted_chars,
+        )
+        if not is_docling_available():
+            raise RuntimeError(
+                "This PDF appears to be scanned/image-only with insufficient embedded text. "
+                "Docling OCR is required but not installed in this environment."
+            )
+
     if not is_docling_available():
         raise RuntimeError(
             "Docling is not installed in the backend environment. "
-            "Install it with `pip install docling` to parse PDF, DOCX, XLSX, and image files."
+            "Install it with `pip install -r requirements-docling.txt` to parse scanned PDFs, DOCX, XLSX, and image files."
         )
 
     # Lazy import keeps FastAPI startup fast
