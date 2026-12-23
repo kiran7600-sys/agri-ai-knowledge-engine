@@ -142,7 +142,7 @@ export default function AiTestingPage() {
 
   return (
     <div className="space-y-6">
-      <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
+      <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs sm:p-6">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
           <div className="flex items-start gap-3">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-orange-50 text-orange-600">
@@ -265,7 +265,7 @@ export default function AiTestingPage() {
 
       <form
         onSubmit={(e) => void handleSubmit(e)}
-        className="space-y-4 rounded-xl border border-slate-200 bg-white p-6 shadow-xs"
+        className="space-y-4 rounded-xl border border-slate-200 bg-white p-4 shadow-xs sm:p-6"
       >
         <div>
           <label htmlFor="test-query" className="block text-sm font-medium text-slate-900">
@@ -283,13 +283,13 @@ export default function AiTestingPage() {
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="e.g., How does Alternate Wetting and Drying affect rice water usage?"
-                className="w-full rounded-lg border border-slate-300 py-2.5 pl-9 pr-3 text-sm text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20"
+                className="w-full rounded-lg border border-slate-300 py-3 pl-9 pr-3 text-base text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20 sm:py-2.5 sm:text-sm"
               />
             </div>
             <button
               type="submit"
               disabled={running}
-              className="inline-flex items-center justify-center gap-2 rounded-lg bg-orange-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-orange-700 disabled:opacity-60"
+              className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-orange-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-orange-700 disabled:opacity-60 sm:min-h-0"
             >
               <Sparkles className="h-4 w-4" aria-hidden="true" />
               {running ? "Running..." : "Run Test"}
@@ -297,13 +297,13 @@ export default function AiTestingPage() {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-4 text-xs text-slate-700">
-          <label className="flex items-center gap-2">
+        <div className="grid grid-cols-2 gap-3 text-xs text-slate-700 sm:flex sm:flex-wrap sm:items-center sm:gap-4">
+          <label className="flex flex-col gap-1 sm:flex-row sm:items-center sm:gap-2">
             <span>Mode</span>
             <select
               value={mode}
               onChange={(e) => setMode(e.target.value as RetrievalMode)}
-              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-orange-500 focus:outline-none"
+              className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900 focus:border-orange-500 focus:outline-none sm:py-1.5 sm:text-xs"
             >
               <option value="auto">Auto (Hybrid / Keyword)</option>
               <option value="keyword">Keyword Only</option>
@@ -312,12 +312,12 @@ export default function AiTestingPage() {
             </select>
           </label>
 
-          <label className="flex items-center gap-2">
+          <label className="flex flex-col gap-1 sm:flex-row sm:items-center sm:gap-2">
             <span>Top K</span>
             <select
               value={topK}
               onChange={(e) => setTopK(Number(e.target.value))}
-              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-orange-500 focus:outline-none"
+              className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900 focus:border-orange-500 focus:outline-none sm:py-1.5 sm:text-xs"
             >
               {[3, 5, 8, 10].map((k) => (
                 <option key={k} value={k}>
@@ -327,7 +327,7 @@ export default function AiTestingPage() {
             </select>
           </label>
 
-          <label className="flex items-center gap-2">
+          <label className="col-span-2 flex min-h-[32px] items-center gap-2 sm:col-span-1">
             <input
               type="checkbox"
               checked={approvedOnly}
@@ -337,7 +337,7 @@ export default function AiTestingPage() {
             <span>Approved records only</span>
           </label>
 
-          <label className="flex items-center gap-2">
+          <label className="col-span-2 flex min-h-[32px] items-center gap-2 sm:col-span-1">
             <input
               type="checkbox"
               checked={generateAnswer}
@@ -351,7 +351,7 @@ export default function AiTestingPage() {
 
       {result ? (
         <div className="space-y-5">
-          <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
+          <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs sm:p-6">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-base font-semibold text-slate-900">Response</h2>
               <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
@@ -415,7 +415,7 @@ export default function AiTestingPage() {
             ) : null}
 
             {result.answer ? (
-              <div className="mt-4 whitespace-pre-wrap rounded-lg border border-orange-100 bg-orange-50/40 p-4 text-sm leading-relaxed text-slate-900">
+              <div className="mt-4 break-words whitespace-pre-wrap rounded-lg border border-orange-100 bg-orange-50/40 p-3.5 text-sm leading-relaxed text-slate-900 sm:p-4">
                 {result.answer}
               </div>
             ) : null}
@@ -562,7 +562,7 @@ export default function AiTestingPage() {
         </div>
       ) : null}
 
-      <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
+      <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs sm:p-6">
         <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-slate-500">
           <History className="h-3.5 w-3.5" aria-hidden="true" />
           Recent Retrieval Test Logs ({logs.length})

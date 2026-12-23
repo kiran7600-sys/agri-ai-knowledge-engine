@@ -107,7 +107,7 @@ export default function ProcessingQueuePage() {
 
   return (
     <div className="space-y-6">
-      <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
+      <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs sm:p-6">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex items-start gap-3">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-orange-50 text-orange-600">
@@ -122,12 +122,12 @@ export default function ProcessingQueuePage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="grid grid-cols-2 gap-2 sm:flex sm:items-center">
             <select
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value)}
               aria-label="Filter jobs by status"
-              className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20"
+              className="rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20 sm:py-2"
             >
               <option value="">All statuses</option>
               <option value="queued">Queued</option>
@@ -139,7 +139,7 @@ export default function ProcessingQueuePage() {
               type="button"
               onClick={() => void loadJobs()}
               disabled={loading}
-              className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+              className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 sm:py-2"
             >
               <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
               Refresh
@@ -178,94 +178,165 @@ export default function ProcessingQueuePage() {
         ) : null}
 
         {jobs.length > 0 ? (
-          <div className="overflow-x-auto">
-            <table className="min-w-full divide-y divide-slate-200 text-sm">
-              <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">
-                <tr>
-                  <th className="px-6 py-3">Document</th>
-                  <th className="px-4 py-3">Status</th>
-                  <th className="px-4 py-3">Stage / Progress</th>
-                  <th className="px-4 py-3">Attempts</th>
-                  <th className="px-4 py-3">Pipeline</th>
-                  <th className="px-6 py-3 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {jobs.map((job) => (
-                  <tr key={job.id} className="hover:bg-slate-50/70">
-                    <td className="px-6 py-4">
-                      <p className="font-medium text-slate-900">
+          <>
+            {/* Mobile card layout */}
+            <ul className="divide-y divide-slate-100 md:hidden">
+              {jobs.map((job) => (
+                <li key={job.id} className="space-y-3 p-4">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="break-words text-sm font-semibold text-slate-900">
                         {job.source_title ?? "Untitled document"}
                       </p>
-                      <p className="mt-0.5 text-xs text-slate-500">
+                      <p className="mt-0.5 break-all text-xs text-slate-500">
                         {job.source_file_name ?? job.source_document_id}
                       </p>
-                      {job.error_message ? (
-                        <p className="mt-1 max-w-md truncate text-xs text-red-600">
-                          {job.error_code ? `${job.error_code}: ` : ""}
-                          {job.error_message}
-                        </p>
-                      ) : null}
-                    </td>
-                    <td className="px-4 py-4">
+                    </div>
+                    <div className="shrink-0">
                       <StatusBadge label={job.job_status} tone={jobTone(job.job_status)} />
-                    </td>
-                    <td className="px-4 py-4">
-                      <div className="w-36">
-                        <div className="flex items-center justify-between text-xs text-slate-600">
-                          <span>{job.current_stage}</span>
-                          <span>{job.progress_percent}%</span>
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between text-xs text-slate-600">
+                      <span>{job.current_stage}</span>
+                      <span>
+                        {job.progress_percent}% · Attempt {job.attempt_count}
+                      </span>
+                    </div>
+                    <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-slate-200">
+                      <div
+                        className={`h-full rounded-full transition-all ${
+                          job.job_status === "failed" ? "bg-red-500" : "bg-orange-500"
+                        }`}
+                        style={{ width: `${job.progress_percent}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  {job.error_message ? (
+                    <p className="break-words rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                      {job.error_code ? `${job.error_code}: ` : ""}
+                      {job.error_message}
+                    </p>
+                  ) : null}
+
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void openLogs(job.id)}
+                      disabled={loadingLogs}
+                      className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:border-orange-300 hover:text-orange-700"
+                    >
+                      <ScrollText className="h-3.5 w-3.5" aria-hidden="true" />
+                      Logs
+                    </button>
+                    {job.job_status === "failed" || job.job_status === "cancelled" ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleRetry(job.id)}
+                        disabled={retryingId === job.id}
+                        className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-1.5 rounded-lg bg-orange-600 px-3 py-2 text-xs font-medium text-white hover:bg-orange-700 disabled:opacity-60"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                        Retry
+                      </button>
+                    ) : null}
+                  </div>
+                </li>
+              ))}
+            </ul>
+
+            {/* Desktop table layout */}
+            <div className="hidden overflow-x-auto md:block">
+              <table className="min-w-full divide-y divide-slate-200 text-sm">
+                <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">
+                  <tr>
+                    <th className="px-6 py-3">Document</th>
+                    <th className="px-4 py-3">Status</th>
+                    <th className="px-4 py-3">Stage / Progress</th>
+                    <th className="px-4 py-3">Attempts</th>
+                    <th className="px-4 py-3">Pipeline</th>
+                    <th className="px-6 py-3 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {jobs.map((job) => (
+                    <tr key={job.id} className="hover:bg-slate-50/70">
+                      <td className="px-6 py-4">
+                        <p className="font-medium text-slate-900">
+                          {job.source_title ?? "Untitled document"}
+                        </p>
+                        <p className="mt-0.5 text-xs text-slate-500">
+                          {job.source_file_name ?? job.source_document_id}
+                        </p>
+                        {job.error_message ? (
+                          <p className="mt-1 max-w-md truncate text-xs text-red-600">
+                            {job.error_code ? `${job.error_code}: ` : ""}
+                            {job.error_message}
+                          </p>
+                        ) : null}
+                      </td>
+                      <td className="px-4 py-4">
+                        <StatusBadge label={job.job_status} tone={jobTone(job.job_status)} />
+                      </td>
+                      <td className="px-4 py-4">
+                        <div className="w-36">
+                          <div className="flex items-center justify-between text-xs text-slate-600">
+                            <span>{job.current_stage}</span>
+                            <span>{job.progress_percent}%</span>
+                          </div>
+                          <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+                            <div
+                              className={`h-full rounded-full transition-all ${
+                                job.job_status === "failed" ? "bg-red-500" : "bg-orange-500"
+                              }`}
+                              style={{ width: `${job.progress_percent}%` }}
+                            />
+                          </div>
                         </div>
-                        <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
-                          <div
-                            className={`h-full rounded-full transition-all ${
-                              job.job_status === "failed" ? "bg-red-500" : "bg-orange-500"
-                            }`}
-                            style={{ width: `${job.progress_percent}%` }}
-                          />
-                        </div>
-                      </div>
-                    </td>
-                    <td className="px-4 py-4 text-xs text-slate-600">{job.attempt_count}</td>
-                    <td className="px-4 py-4 text-xs text-slate-600">
-                      {job.pipeline_version ?? "—"}
-                    </td>
-                    <td className="px-6 py-4 text-right">
-                      <div className="inline-flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => void openLogs(job.id)}
-                          disabled={loadingLogs}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:border-orange-300 hover:text-orange-700"
-                        >
-                          <ScrollText className="h-3.5 w-3.5" aria-hidden="true" />
-                          Logs
-                        </button>
-                        {job.job_status === "failed" || job.job_status === "cancelled" ? (
+                      </td>
+                      <td className="px-4 py-4 text-xs text-slate-600">{job.attempt_count}</td>
+                      <td className="px-4 py-4 text-xs text-slate-600">
+                        {job.pipeline_version ?? "—"}
+                      </td>
+                      <td className="px-6 py-4 text-right">
+                        <div className="inline-flex items-center gap-2">
                           <button
                             type="button"
-                            onClick={() => void handleRetry(job.id)}
-                            disabled={retryingId === job.id}
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-orange-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-orange-700 disabled:opacity-60"
+                            onClick={() => void openLogs(job.id)}
+                            disabled={loadingLogs}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:border-orange-300 hover:text-orange-700"
                           >
-                            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                            Retry
+                            <ScrollText className="h-3.5 w-3.5" aria-hidden="true" />
+                            Logs
                           </button>
-                        ) : null}
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                          {job.job_status === "failed" || job.job_status === "cancelled" ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleRetry(job.id)}
+                              disabled={retryingId === job.id}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-orange-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-orange-700 disabled:opacity-60"
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                              Retry
+                            </button>
+                          ) : null}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
         ) : null}
       </section>
 
       {selectedJob ? (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
-          <div className="flex max-h-[85vh] w-full max-w-2xl flex-col rounded-xl bg-white shadow-xl">
-            <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/40 p-0 sm:items-center sm:p-4">
+          <div className="pb-safe flex max-h-[88vh] w-full max-w-2xl flex-col rounded-t-2xl bg-white shadow-xl sm:rounded-xl">
+            <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3.5 sm:px-6 sm:py-4">
               <div>
                 <h2 className="text-base font-semibold text-slate-900">
                   Job Logs · {selectedJob.source_title ?? selectedJob.id.slice(0, 8)}

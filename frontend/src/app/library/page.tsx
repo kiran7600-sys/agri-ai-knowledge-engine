@@ -77,7 +77,7 @@ export default function KnowledgeLibraryPage() {
 
   return (
     <div className="space-y-6">
-      <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
+      <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs sm:p-6">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex items-start gap-3">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-orange-50 text-orange-600">
@@ -114,37 +114,39 @@ export default function KnowledgeLibraryPage() {
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search extracted knowledge, headings, or source titles..."
-              className="w-full rounded-lg border border-slate-300 py-2 pl-9 pr-3 text-sm text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20"
+              className="w-full rounded-lg border border-slate-300 py-2.5 pl-9 pr-3 text-base text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20 sm:py-2 sm:text-sm"
             />
           </div>
 
-          <select
-            value={recordType}
-            onChange={(e) => setRecordType(e.target.value)}
-            aria-label="Filter by record type"
-            className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20"
-          >
-            <option value="">All record types</option>
-            {Object.entries(RECORD_TYPE_LABELS).map(([value, label]) => (
-              <option key={value} value={value}>
-                {label}
-              </option>
-            ))}
-          </select>
+          <div className="grid grid-cols-2 gap-2 sm:flex sm:gap-3">
+            <select
+              value={recordType}
+              onChange={(e) => setRecordType(e.target.value)}
+              aria-label="Filter by record type"
+              className="min-w-0 rounded-lg border border-slate-300 bg-white px-2.5 py-2.5 text-sm text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20 sm:px-3 sm:py-2"
+            >
+              <option value="">All types</option>
+              {Object.entries(RECORD_TYPE_LABELS).map(([value, label]) => (
+                <option key={value} value={value}>
+                  {label}
+                </option>
+              ))}
+            </select>
 
-          <select
-            value={reviewStatus}
-            onChange={(e) => setReviewStatus(e.target.value)}
-            aria-label="Filter by review status"
-            className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20"
-          >
-            <option value="">All review statuses</option>
-            {Object.entries(REVIEW_STATUS_LABELS).map(([value, label]) => (
-              <option key={value} value={value}>
-                {label}
-              </option>
-            ))}
-          </select>
+            <select
+              value={reviewStatus}
+              onChange={(e) => setReviewStatus(e.target.value)}
+              aria-label="Filter by review status"
+              className="min-w-0 rounded-lg border border-slate-300 bg-white px-2.5 py-2.5 text-sm text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20 sm:px-3 sm:py-2"
+            >
+              <option value="">All statuses</option>
+              {Object.entries(REVIEW_STATUS_LABELS).map(([value, label]) => (
+                <option key={value} value={value}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
       </section>
 
@@ -219,9 +221,9 @@ export default function KnowledgeLibraryPage() {
       </section>
 
       {selected ? (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
-          <div className="flex max-h-[85vh] w-full max-w-3xl flex-col rounded-xl bg-white shadow-xl">
-            <div className="flex items-start justify-between border-b border-slate-200 px-6 py-4">
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/40 p-0 sm:items-center sm:p-4">
+          <div className="pb-safe flex max-h-[88vh] w-full max-w-3xl flex-col rounded-t-2xl bg-white shadow-xl sm:rounded-xl">
+            <div className="flex items-start justify-between border-b border-slate-200 px-4 py-3.5 sm:px-6 sm:py-4">
               <div>
                 <h2 className="text-base font-semibold text-slate-900">
                   {selected.title ?? selected.section_heading ?? "Knowledge Record"}

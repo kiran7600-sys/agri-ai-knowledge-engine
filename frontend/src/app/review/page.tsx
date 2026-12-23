@@ -187,7 +187,7 @@ export default function KnowledgeReviewPage() {
 
   return (
     <div className="space-y-6">
-      <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
+      <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs sm:p-6">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex items-start gap-3">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-orange-50 text-orange-600">
@@ -213,7 +213,7 @@ export default function KnowledgeReviewPage() {
           </button>
         </div>
 
-        <div className="mt-5 flex flex-wrap gap-2">
+        <div className="no-scrollbar mt-5 flex items-center gap-2 overflow-x-auto pb-1 sm:flex-wrap sm:overflow-visible sm:pb-0">
           {FILTER_TABS.map((tab) => {
             const active = statusFilter === tab.value;
             return (
@@ -221,7 +221,7 @@ export default function KnowledgeReviewPage() {
                 key={tab.value || "all"}
                 type="button"
                 onClick={() => setStatusFilter(tab.value)}
-                className={`rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                className={`shrink-0 rounded-lg px-3.5 py-2 text-xs font-medium transition-colors sm:py-1.5 ${
                   active
                     ? "bg-orange-600 text-white"
                     : "border border-slate-200 bg-slate-50 text-slate-700 hover:border-orange-300 hover:text-orange-700"
@@ -231,7 +231,7 @@ export default function KnowledgeReviewPage() {
               </button>
             );
           })}
-          <span className="ml-auto self-center text-xs text-slate-500">
+          <span className="ml-auto shrink-0 self-center pl-2 text-xs text-slate-500">
             {loading ? "Loading..." : `${total} record${total === 1 ? "" : "s"}`}
           </span>
         </div>
@@ -268,7 +268,7 @@ export default function KnowledgeReviewPage() {
       {items.length > 0 ? (
         <div className="grid gap-6 lg:grid-cols-12">
           <aside className="space-y-2.5 lg:col-span-4">
-            <div className="max-h-[70vh] space-y-2.5 overflow-y-auto pr-1">
+            <div className="max-h-[38vh] space-y-2.5 overflow-y-auto pr-1 lg:max-h-[70vh]">
               {items.map((item) => {
                 const active = item.id === selectedId;
                 return (
@@ -306,7 +306,7 @@ export default function KnowledgeReviewPage() {
 
           <section className="space-y-5 lg:col-span-8">
             {selectedRecord ? (
-              <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
+              <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs sm:p-6">
                 <div className="flex flex-col gap-3 border-b border-slate-100 pb-4 sm:flex-row sm:items-start sm:justify-between">
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
@@ -409,12 +409,12 @@ export default function KnowledgeReviewPage() {
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap gap-2.5 border-t border-slate-100 pt-4">
+                  <div className="grid grid-cols-2 gap-2.5 border-t border-slate-100 pt-4 sm:flex sm:flex-wrap">
                     <button
                       type="button"
                       onClick={() => void handleDecision("approved")}
                       disabled={submitting !== null}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-60"
+                      className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-60 sm:min-h-0"
                     >
                       <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
                       {submitting === "approved" ? "Approving..." : "Approve"}
@@ -423,7 +423,7 @@ export default function KnowledgeReviewPage() {
                       type="button"
                       onClick={() => void handleDecision("edited")}
                       disabled={submitting !== null || !isDirty}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-orange-600 px-4 py-2 text-sm font-medium text-white hover:bg-orange-700 disabled:cursor-not-allowed disabled:opacity-50"
+                      className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg bg-orange-600 px-4 py-2 text-sm font-medium text-white hover:bg-orange-700 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-0"
                     >
                       <Save className="h-4 w-4" aria-hidden="true" />
                       {submitting === "edited" ? "Saving..." : "Save Edit"}
@@ -432,7 +432,7 @@ export default function KnowledgeReviewPage() {
                       type="button"
                       onClick={() => void handleDecision("needs_edit")}
                       disabled={submitting !== null}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-4 py-2 text-sm font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-60"
+                      className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-4 py-2 text-sm font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-60 sm:min-h-0"
                     >
                       <Flag className="h-4 w-4" aria-hidden="true" />
                       Needs Edit
@@ -441,7 +441,7 @@ export default function KnowledgeReviewPage() {
                       type="button"
                       onClick={() => void handleDecision("rejected")}
                       disabled={submitting !== null}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-4 py-2 text-sm font-medium text-red-700 hover:bg-red-100 disabled:opacity-60"
+                      className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-4 py-2 text-sm font-medium text-red-700 hover:bg-red-100 disabled:opacity-60 sm:min-h-0"
                     >
                       <XCircle className="h-4 w-4" aria-hidden="true" />
                       Reject

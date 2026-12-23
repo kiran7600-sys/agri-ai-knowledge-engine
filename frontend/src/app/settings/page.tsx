@@ -56,7 +56,7 @@ export default function SettingsPage() {
 
   return (
     <div className="space-y-6">
-      <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
+      <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs sm:p-6">
         <h1 className="text-xl font-semibold text-slate-900">Settings</h1>
         <p className="mt-1 text-sm text-slate-600">
           Non-secret overview of backend configuration and integration readiness. Secret API keys
@@ -71,13 +71,13 @@ export default function SettingsPage() {
             <p className="mt-0.5 text-xs text-slate-600">
               Frontend environment exposes only{" "}
               <code className="rounded bg-white px-1 py-0.5">NEXT_PUBLIC_API_BASE_URL</code>{" "}
-              (currently <code className="rounded bg-white px-1 py-0.5">{getApiBaseUrl()}</code>).
+              (currently <code className="break-all rounded bg-white px-1 py-0.5">{getApiBaseUrl()}</code>).
             </p>
           </div>
         </div>
       </section>
 
-      <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
+      <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs sm:p-6">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <h2 className="text-base font-semibold text-slate-900">Backend Integration Status</h2>
           <button
@@ -182,9 +182,9 @@ function LiveCheckCard({
 
 function SettingRow({ label, value }: { label: string; value: string }) {
   return (
-    <div className="flex items-center justify-between gap-4 py-3">
+    <div className="flex flex-col gap-0.5 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
       <dt className="text-slate-600">{label}</dt>
-      <dd className="font-medium text-slate-900">{value}</dd>
+      <dd className="break-all font-medium text-slate-900 sm:text-right">{value}</dd>
     </div>
   );
 }

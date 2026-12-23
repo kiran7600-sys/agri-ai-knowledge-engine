@@ -120,7 +120,7 @@ export default function DocumentUploadPage() {
 
   return (
     <div className="space-y-6">
-      <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
+      <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs sm:p-6">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
           <div className="flex items-start gap-3">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-orange-50 text-orange-600">
@@ -169,7 +169,7 @@ export default function DocumentUploadPage() {
             <p className="text-xs text-emerald-800">
               <span className="font-medium">{uploadedDoc.title}</span> ({uploadedDoc.file_name},{" "}
               {formatBytes(uploadedDoc.file_size_bytes)}) saved to{" "}
-              <code className="rounded bg-white px-1 py-0.5">{uploadedDoc.storage_path}</code>.
+              <code className="break-all rounded bg-white px-1 py-0.5">{uploadedDoc.storage_path}</code>.
             </p>
             <Link
               href="/sources"
@@ -190,7 +190,7 @@ export default function DocumentUploadPage() {
 
       <form
         onSubmit={(e) => void handleSubmit(e)}
-        className="space-y-6 rounded-xl border border-slate-200 bg-white p-6 shadow-xs"
+        className="space-y-6 rounded-xl border border-slate-200 bg-white p-4 shadow-xs sm:p-6"
       >
         <div>
           <label className="block text-sm font-medium text-slate-900">
@@ -227,7 +227,7 @@ export default function DocumentUploadPage() {
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               placeholder="e.g., Rice Integrated Pest Management Handbook"
-              className="mt-1.5 w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20"
+              className="mt-1.5 w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-base text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20 sm:py-2 sm:text-sm"
             />
           </div>
 
@@ -239,7 +239,7 @@ export default function DocumentUploadPage() {
               id="doc-type"
               value={documentType}
               onChange={(e) => setDocumentType(e.target.value as DocumentType)}
-              className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20"
+              className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-base text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20 sm:py-2 sm:text-sm"
             >
               {Object.entries(DOCUMENT_TYPE_LABELS).map(([value, label]) => (
                 <option key={value} value={value}>
@@ -259,7 +259,7 @@ export default function DocumentUploadPage() {
               value={language}
               onChange={(e) => setLanguage(e.target.value)}
               placeholder="en"
-              className="mt-1.5 w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20"
+              className="mt-1.5 w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-base text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20 sm:py-2 sm:text-sm"
             />
           </div>
 
@@ -273,7 +273,7 @@ export default function DocumentUploadPage() {
               value={author}
               onChange={(e) => setAuthor(e.target.value)}
               placeholder="e.g., FAO, ICAR, or researcher name"
-              className="mt-1.5 w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20"
+              className="mt-1.5 w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-base text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20 sm:py-2 sm:text-sm"
             />
           </div>
 
@@ -287,7 +287,7 @@ export default function DocumentUploadPage() {
               value={publisher}
               onChange={(e) => setPublisher(e.target.value)}
               placeholder="e.g., Ministry of Agriculture"
-              className="mt-1.5 w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20"
+              className="mt-1.5 w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-base text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20 sm:py-2 sm:text-sm"
             />
           </div>
 
@@ -303,7 +303,7 @@ export default function DocumentUploadPage() {
               value={publicationYear}
               onChange={(e) => setPublicationYear(e.target.value)}
               placeholder="e.g., 2024"
-              className="mt-1.5 w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20"
+              className="mt-1.5 w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-base text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20 sm:py-2 sm:text-sm"
             />
           </div>
 
@@ -317,7 +317,7 @@ export default function DocumentUploadPage() {
               value={edition}
               onChange={(e) => setEdition(e.target.value)}
               placeholder="e.g., 2nd Edition"
-              className="mt-1.5 w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20"
+              className="mt-1.5 w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-base text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20 sm:py-2 sm:text-sm"
             />
           </div>
 
@@ -331,7 +331,7 @@ export default function DocumentUploadPage() {
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               placeholder="Optional description of crops, regions, or topics covered..."
-              className="mt-1.5 w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20"
+              className="mt-1.5 w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-base text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20 sm:py-2 sm:text-sm"
             />
           </div>
         </div>
