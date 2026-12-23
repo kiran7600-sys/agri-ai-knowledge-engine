@@ -34,11 +34,12 @@ from app.schemas.ai import (
     RetrievalTestResponse,
     RetrievedChunk,
 )
-from app.services.query_decomposer import QueryPlan, decompose_query
+from app.services.query_decomposer import QueryPlan, decompose_query, is_likely_compound_query
 from app.services.retrieval_ranker import (
     RankedCandidate,
     RejectedInfo,
     extract_best_supporting_sentence,
+    extract_priority_terms,
     rank_and_filter_candidates,
 )
 
@@ -260,6 +261,71 @@ _COMPARATIVE_SYSTEM_PROMPT = (
     "- When synthesizing the comparison, contrast only facts supported by the excerpts (e.g., time period, region, purpose, scale, characteristics, practices).\n"
     "- Include ONLY excerpt indices actually used in the answer; keep quotes verbatim."
 )
+
+_DECOMPOSE_SYSTEM_PROMPT = (
+    "You split complex agricultural questions into 2 to 5 standalone, concise, factual sub-questions "
+    "for document retrieval. Resolve pronouns (e.g., replace 'those carbohydrates' with 'carbohydrates') "
+    "and keep crop context (e.g., 'in grapevines') in each sub-question. "
+    'Return ONLY valid JSON: {"subclaims": ["...", "..."]}.'
+)
+
+_COMPOUND_SYNTHESIS_SYSTEM_PROMPT = (
+    "You are an agricultural knowledge verification assistant for the Agri AI Knowledge Engine.\n"
+    "You will receive a multi-part Question, a Required Response Language, a list of factual Subclaims, "
+    "and numbered Reference Excerpts [1], [2], ...\n"
+    "Evidence for DIFFERENT subclaims MAY appear in DIFFERENT excerpts — do NOT require any single excerpt "
+    "to answer the entire question.\n"
+    "Answer STRICTLY using ONLY facts explicitly stated in the provided excerpts.\n"
+    "Return ONLY valid JSON (no markdown fences, no extra prose) with this exact shape:\n"
+    "{\n"
+    '  "sufficient_evidence": true or false,\n'
+    '  "partial_evidence": true or false,\n'
+    '  "concept_coverage": [\n'
+    '    {"concept": "exact subclaim text", "supported": true or false, "supporting_indices": [1], "missing_note": null or "brief explanation of what is missing"}\n'
+    "  ],\n"
+    '  "answer": "Concise synthesis covering ONLY the supported subclaims, citing inline bracket numbers [1], [2] for EVERY factual claim. If some subclaims are unsupported, include a brief final note stating clearly which parts were not supported by the retrieved passages. Empty string ONLY if zero subclaims are supported.",\n'
+    '  "cited_indices": [1, 2],\n'
+    '  "supporting_quotes": {"1": "Short verbatim quote copied from excerpt 1", "2": "Short verbatim quote copied from excerpt 2"},\n'
+    '  "rejected_reasons": {"3": "Brief reason why excerpt 3 does not directly support any subclaim"}\n'
+    "}\n"
+    "Strict language & grounding rules:\n"
+    "- Write the \"answer\" field (and any \"missing_note\") strictly in the specified Required Response Language (an explicit language request from the user always overrides the question's language).\n"
+    "- When responding in Marathi or another non-English language, preserve technical agricultural terms in English (or include the English term in parentheses) whenever translation could cause confusion or change meaning.\n"
+    "- DO NOT translate source citations, document titles, page numbers, scientific names (e.g., Vitis vinifera L.), chemical/product names, proper nouns, or numbers.\n"
+    "- Keep \"supporting_quotes\" strictly verbatim in the original excerpt language so citations remain verifiable against the source document.\n"
+    "- Evaluate EACH listed subclaim independently by reading EVERY excerpt in FULL.\n"
+    "- NEVER invent, assume, or bridge missing causal or scientific relationships between excerpts; if a link or subclaim is not explicitly stated, mark that subclaim supported=false and explain what is missing in missing_note.\n"
+    "- Set sufficient_evidence=true and partial_evidence=false ONLY when ALL listed subclaims have direct supporting excerpts.\n"
+    "- If AT LEAST ONE subclaim is supported and AT LEAST ONE is unsupported, set sufficient_evidence=false, partial_evidence=true, answer ONLY the supported subclaims with inline citations, and clearly identify the unsupported parts.\n"
+    "- If ZERO subclaims are supported, set sufficient_evidence=false, partial_evidence=false, answer=\"\", and cited_indices=[].\n"
+    "- Never mark a subclaim supported=true if it has no supporting excerpt index.\n"
+    "- Include ONLY excerpt indices that directly support a specific factual claim in your answer; keep quotes verbatim."
+)
+
+
+async def _decompose_compound_with_llm(settings: Settings, query: str) -> QueryPlan | None:
+    """Fallback LLM subclaim splitter used only when heuristics detect a compound query."""
+    if not settings.is_ai_configured:
+        return None
+    try:
+        llm = create_llm_provider(settings)
+        res = await llm.generate_answer(
+            system_prompt=_DECOMPOSE_SYSTEM_PROMPT,
+            user_prompt=query,
+            timeout_seconds=10.0,
+            max_output_tokens=256,
+            json_mode=True,
+        )
+        parsed = _parse_structured_llm_output(res.text)
+        if not parsed or not isinstance(parsed.get("subclaims"), list):
+            return None
+        subclaims = [str(s).strip() for s in parsed["subclaims"] if isinstance(s, str) and len(s.strip()) >= 5][:5]
+        if len(subclaims) >= 2:
+            logger.info("LLM decomposed compound query into %d subclaims: %r", len(subclaims), subclaims)
+            return QueryPlan(is_comparative=False, concepts=subclaims, query_type="compound")
+    except Exception as exc:
+        logger.warning("LLM compound query decomposition failed; using single-query path: %s", exc)
+    return None
 
 
 def _has_non_latin_script(text: str) -> bool:
@@ -522,11 +588,13 @@ def _search_keyword_sync(
     approved_only: bool,
     limit: int,
 ) -> list[dict[str, Any]]:
+    priority_terms = extract_priority_terms(query_text)
     with get_db_connection(settings) as conn:
         return RetrievalRepository(conn).search_keyword(
             query_text=query_text,
             approved_only=approved_only,
             limit=limit,
+            priority_terms=priority_terms or None,
         )
 
 
@@ -661,7 +729,7 @@ async def _retrieve_and_rank(
     elif use_vector and not settings.is_embedding_configured and payload.mode != "keyword":
         retrieval_note = "Embedding provider not configured — using 3-tier keyword/fuzzy search."
 
-    if not plan.is_comparative:
+    if not plan.is_multi_part:
         selected, rejected, candidate_ids, mode_used = await _retrieve_for_query(
             settings,
             query_text=query_text,
@@ -675,16 +743,15 @@ async def _retrieve_and_rank(
         )
         return selected, rejected, mode_used, len(candidate_ids), retrieval_note, []
 
-    # Comparative multi-concept retrieval: retrieve each concept under the SAME strict thresholds
-    per_concept_k = max(3, (payload.top_k + 1) // 2)
-    merged_selected: dict[str, RankedCandidate] = {}
-    merged_rejected: dict[str, RejectedCandidate] = {}
-    all_candidate_ids: set[str] = set()
-    modes_seen: set[str] = set()
-    concept_evidences: list[ConceptEvidence] = []
-
-    for concept in plan.concepts:
-        c_sel, c_rej, c_ids, c_mode = await _retrieve_for_query(
+    # Multi-part retrieval (comparative OR compound): retrieve each concept/subclaim concurrently
+    # under the EXACT SAME strict thresholds so focused passages are not diluted by the full sentence.
+    per_concept_k = (
+        max(3, min(4, (payload.top_k + 1) // 2 + 1))
+        if plan.is_compound
+        else max(3, (payload.top_k + 1) // 2)
+    )
+    concept_tasks = [
+        _retrieve_for_query(
             settings,
             query_text=concept,
             mode=payload.mode,
@@ -695,17 +762,32 @@ async def _retrieve_and_rank(
             use_vector=use_vector,
             use_keyword=use_keyword,
         )
+        for concept in plan.concepts
+    ]
+    concept_results = await asyncio.gather(*concept_tasks)
+
+    merged_selected: dict[str, RankedCandidate] = {}
+    merged_rejected: dict[str, RejectedCandidate] = {}
+    all_candidate_ids: set[str] = set()
+    modes_seen: set[str] = set()
+    concept_evidences: list[ConceptEvidence] = []
+    per_concept_ordered_ids: list[list[str]] = []
+
+    for concept, (c_sel, c_rej, c_ids, c_mode) in zip(plan.concepts, concept_results):
         all_candidate_ids.update(c_ids)
         modes_seen.add(c_mode)
 
         supported_ids: list[UUID] = []
+        ordered_rids: list[str] = []
         for cand in c_sel:
             rid = str(cand.row["knowledge_record_id"])
             supported_ids.append(cand.row["knowledge_record_id"])
+            ordered_rids.append(rid)
             existing = merged_selected.get(rid)
             if existing is None or cand.combined_score > existing.combined_score:
                 merged_selected[rid] = cand
             merged_rejected.pop(rid, None)
+        per_concept_ordered_ids.append(ordered_rids)
 
         for rej in c_rej:
             rid = str(rej.knowledge_record_id)
@@ -723,11 +805,54 @@ async def _retrieve_and_rank(
             )
         )
 
-    combined_selected = sorted(
-        merged_selected.values(),
-        key=lambda c: c.combined_score,
-        reverse=True,
-    )
+    # Round-robin selection across subclaims up to max_merged_k so every supported subclaim gets
+    # representation even if another subclaim has higher raw keyword scores.
+    max_merged_k = max(payload.top_k, min(len(plan.concepts) * 3, 12)) if plan.is_compound else len(merged_selected)
+    if len(merged_selected) > max_merged_k:
+        chosen_rids: list[str] = []
+        chosen_set: set[str] = set()
+        max_depth = max((len(ids) for ids in per_concept_ordered_ids), default=0)
+        for depth in range(max_depth):
+            for ids in per_concept_ordered_ids:
+                if depth < len(ids):
+                    rid = ids[depth]
+                    if rid not in chosen_set and rid in merged_selected:
+                        chosen_set.add(rid)
+                        chosen_rids.append(rid)
+                        if len(chosen_rids) >= max_merged_k:
+                            break
+            if len(chosen_rids) >= max_merged_k:
+                break
+        for rid, cand in list(merged_selected.items()):
+            if rid not in chosen_set:
+                merged_rejected[rid] = _to_rejected_schema(
+                    RejectedInfo(
+                        row=cand.row,
+                        score=cand.combined_score,
+                        vector_score=cand.vector_score,
+                        keyword_score=cand.keyword_score,
+                        reason=f"Exceeded merged multi-part candidate cap ({max_merged_k}).",
+                    )
+                )
+        combined_selected = sorted(
+            (merged_selected[rid] for rid in chosen_rids),
+            key=lambda c: c.combined_score,
+            reverse=True,
+        )
+        # Update supporting_record_ids to reflect only passages actually forwarded
+        kept_ids = {c.row["knowledge_record_id"] for c in combined_selected}
+        for ce in concept_evidences:
+            ce.supporting_record_ids = [rid for rid in ce.supporting_record_ids if rid in kept_ids]
+            ce.supported = len(ce.supporting_record_ids) > 0
+            if not ce.supported and ce.missing_note is None:
+                ce.missing_note = f"No sufficiently relevant passages retained for '{ce.concept}'."
+    else:
+        combined_selected = sorted(
+            merged_selected.values(),
+            key=lambda c: c.combined_score,
+            reverse=True,
+        )
+
     mode_used = (
         "hybrid"
         if "hybrid" in modes_seen or ("vector" in modes_seen and "keyword" in modes_seen)
@@ -743,6 +868,16 @@ async def _retrieve_and_rank(
     )
 
 
+def _verify_quote_in_content(quote: str | None, content: str) -> bool:
+    if not quote:
+        return False
+    cleaned_quote = " ".join(quote.split()).strip().lower()
+    if len(cleaned_quote) < 12:
+        return False
+    normalized_content = " ".join(content.split()).lower()
+    return cleaned_quote in normalized_content
+
+
 async def _generate_verified_answer(
     settings: Settings,
     *,
@@ -750,6 +885,7 @@ async def _generate_verified_answer(
     quote_query_text: str,
     candidates: list[RankedCandidate],
     plan: QueryPlan,
+    retrieved_concepts: list[ConceptEvidence] | None = None,
 ) -> tuple[
     str,
     str | None,
@@ -774,27 +910,58 @@ async def _generate_verified_answer(
 
     response_language = _detect_response_language(query_text)
     logger.info(
-        "Resolved response language: %s (%s)",
+        "Resolved response language: %s (%s) [query_type=%s, candidates=%d]",
         response_language.name,
         response_language.source,
+        plan.query_type,
+        len(candidates),
     )
-    system_prompt = _COMPARATIVE_SYSTEM_PROMPT if plan.is_comparative else _SYSTEM_PROMPT
-    concept_block = (
-        f"Concepts to compare: {', '.join(plan.concepts)}\n\n"
-        if plan.is_comparative
-        else ""
-    )
+
+    retrieved_support_by_name: dict[str, bool] = {
+        c.concept.strip().lower(): c.supported for c in (retrieved_concepts or [])
+    }
+
+    if plan.is_compound:
+        system_prompt = _COMPOUND_SYNTHESIS_SYSTEM_PROMPT
+        subclaim_lines = []
+        for idx, subclaim in enumerate(plan.concepts, start=1):
+            has_ret = retrieved_support_by_name.get(subclaim.strip().lower(), True)
+            suffix = "" if has_ret else " (NO RETRIEVED PASSAGES — mark supported=false)"
+            subclaim_lines.append(f"{idx}. {subclaim}{suffix}")
+        concept_block = "Subclaims to evaluate independently:\n" + "\n".join(subclaim_lines) + "\n\n"
+    elif plan.is_comparative:
+        system_prompt = _COMPARATIVE_SYSTEM_PROMPT
+        concept_block = f"Concepts to compare: {', '.join(plan.concepts)}\n\n"
+    else:
+        system_prompt = _SYSTEM_PROMPT
+        concept_block = ""
+
     user_prompt = (
         f"Question: {query_text}\n"
         f"Required Response Language: {response_language.instruction}\n\n"
         f"{concept_block}"
         f"Reference Excerpts:\n" + "\n\n---\n\n".join(context_blocks)
     )
-    llm_result = await llm.generate_answer(system_prompt=system_prompt, user_prompt=user_prompt)
+    llm_result = await llm.generate_answer(
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        max_output_tokens=3072 if plan.is_multi_part else 2048,
+        json_mode=True,
+    )
     parsed = _parse_structured_llm_output(llm_result.text)
     verified_concepts: list[ConceptEvidence] | None = None
+    is_partial = False
 
     if parsed is None:
+        logger.warning(
+            "Structured JSON parse failed for provider=%s model=%s lang=%s query_type=%s len=%d preview=%r",
+            llm_result.provider,
+            llm_result.model,
+            response_language.name,
+            plan.query_type,
+            len(llm_result.text),
+            llm_result.text[:300],
+        )
         cited_indices = sorted({int(m) for m in _BRACKET_INDEX_RE.findall(llm_result.text) if int(m) in index_map})
         if not cited_indices:
             rejected = [
@@ -804,7 +971,7 @@ async def _generate_verified_answer(
                         score=c.combined_score,
                         vector_score=c.vector_score,
                         keyword_score=c.keyword_score,
-                        reason="Model response did not reference this excerpt as supporting evidence.",
+                        reason="Model response did not return valid structured evidence citations.",
                     )
                 )
                 for c in candidates
@@ -824,6 +991,7 @@ async def _generate_verified_answer(
         sufficient = True
     else:
         sufficient = bool(parsed.get("sufficient_evidence"))
+        partial_flag = bool(parsed.get("partial_evidence"))
         raw_indices = parsed.get("cited_indices") or []
         cited_indices = []
         seen_idx: set[int] = set()
@@ -838,39 +1006,98 @@ async def _generate_verified_answer(
         supporting_quotes = parsed.get("supporting_quotes") if isinstance(parsed.get("supporting_quotes"), dict) else {}
         rejected_reasons = parsed.get("rejected_reasons") if isinstance(parsed.get("rejected_reasons"), dict) else {}
         raw_answer = str(parsed.get("answer") or "").strip()
+        # Keep only inline bracket markers referencing valid retrieved excerpts
+        if raw_answer:
+            for marker in _BRACKET_INDEX_RE.findall(raw_answer):
+                m_int = int(marker)
+                if m_int in index_map and m_int not in seen_idx:
+                    seen_idx.add(m_int)
+                    cited_indices.append(m_int)
         answer_text = _replace_index_markers(raw_answer, index_map) if raw_answer else ""
 
-        if plan.is_comparative and isinstance(parsed.get("concept_coverage"), list):
+        if plan.is_multi_part and isinstance(parsed.get("concept_coverage"), list):
             verified_concepts = []
+            seen_concept_keys: set[str] = set()
             for entry in parsed["concept_coverage"]:
                 if not isinstance(entry, dict):
                     continue
                 c_name = str(entry.get("concept") or "").strip()
                 if not c_name:
                     continue
+                c_key = c_name.lower()
+                seen_concept_keys.add(c_key)
                 c_indices = []
                 for raw_ci in entry.get("supporting_indices") or []:
                     try:
                         ci = int(raw_ci)
                     except (TypeError, ValueError):
                         continue
-                    if ci in index_map:
+                    if ci in index_map and ci not in c_indices:
                         c_indices.append(ci)
-                is_sup = bool(entry.get("supported")) and len(c_indices) > 0
+                # Server-side guard: if retrieval found 0 passages for a subclaim, never mark it supported
+                retrieval_had_support = retrieved_support_by_name.get(c_key, True)
+                is_sup = bool(entry.get("supported")) and len(c_indices) > 0 and retrieval_had_support
+                if is_sup:
+                    for ci in c_indices:
+                        if ci not in seen_idx:
+                            seen_idx.add(ci)
+                            cited_indices.append(ci)
                 verified_concepts.append(
                     ConceptEvidence(
                         concept=c_name,
                         supported=is_sup,
-                        supporting_record_ids=[index_map[ci].row["knowledge_record_id"] for ci in c_indices],
+                        supporting_record_ids=[index_map[ci].row["knowledge_record_id"] for ci in c_indices]
+                        if is_sup
+                        else [],
                         missing_note=None
                         if is_sup
-                        else str(entry.get("missing_note") or f"No direct evidence found for '{c_name}'."),
+                        else str(
+                            entry.get("missing_note")
+                            or (
+                                f"No sufficiently relevant passages found for '{c_name}'."
+                                if not retrieval_had_support
+                                else f"No direct evidence found for '{c_name}'."
+                            )
+                        ),
                     )
                 )
-            if verified_concepts and not all(vc.supported for vc in verified_concepts):
-                sufficient = False
 
-    if not sufficient or not cited_indices or not answer_text:
+            # Ensure any planned subclaims omitted by the LLM appear explicitly as unsupported
+            if plan.is_compound:
+                for subclaim in plan.concepts:
+                    if subclaim.strip().lower() not in seen_concept_keys:
+                        verified_concepts.append(
+                            ConceptEvidence(
+                                concept=subclaim,
+                                supported=False,
+                                supporting_record_ids=[],
+                                missing_note=f"No direct evidence found for '{subclaim}'.",
+                            )
+                        )
+
+            if verified_concepts:
+                supported_count = sum(1 for vc in verified_concepts if vc.supported)
+                all_supported = supported_count == len(verified_concepts)
+                if plan.is_compound:
+                    if all_supported:
+                        sufficient = True
+                        is_partial = False
+                    elif supported_count > 0:
+                        sufficient = False
+                        is_partial = True
+                    else:
+                        sufficient = False
+                        is_partial = False
+                elif not all_supported:
+                    # Preserve strict all-or-nothing contract for binary comparisons
+                    sufficient = False
+        elif plan.is_compound and partial_flag and cited_indices and answer_text:
+            is_partial = True
+            sufficient = False
+
+    can_answer = (sufficient or is_partial) and bool(cited_indices) and bool(answer_text)
+
+    if not can_answer:
         rejected = [
             _to_rejected_schema(
                 RejectedInfo(
@@ -903,12 +1130,19 @@ async def _generate_verified_answer(
     for idx in cited_indices:
         cand = index_map[idx]
         quote_raw = supporting_quotes.get(str(idx))
+        quote_str = str(quote_raw) if quote_raw else None
+        if quote_str and not _verify_quote_in_content(quote_str, cand.row["content"]):
+            logger.debug(
+                "LLM quote for excerpt [%d] (page %s) was not verbatim; falling back to extracted sentence.",
+                idx,
+                cand.row.get("page_start"),
+            )
         used_citations.append(
             _to_chunk_schema(
                 cand,
                 query=quote_query_text,
                 used_in_answer=True,
-                llm_quote=str(quote_raw) if quote_raw else None,
+                llm_quote=quote_str,
             )
         )
 
@@ -929,8 +1163,9 @@ async def _generate_verified_answer(
                 )
             )
 
+    final_status = "partial_evidence" if is_partial else "answered"
     return (
-        "answered",
+        final_status,
         answer_text,
         llm_result.provider,
         llm_result.model,
@@ -972,11 +1207,21 @@ async def run_retrieval_test(
 ) -> RetrievalTestResponse:
     started = time.perf_counter()
     query_text = payload.query.strip()
+    is_non_latin = _has_non_latin_script(query_text)
     translated_query = await _translate_query_for_retrieval(settings, query_text)
     retrieval_query = translated_query or query_text
     plan = decompose_query(retrieval_query)
+    if (
+        plan.query_type == "single"
+        and settings.is_ai_configured
+        and is_likely_compound_query(retrieval_query)
+    ):
+        llm_plan = await _decompose_compound_with_llm(settings, retrieval_query)
+        if llm_plan is not None:
+            plan = llm_plan
 
-    # Step 1: Retrieve, rank, deduplicate, and threshold-filter candidates (per concept if comparative)
+    # Step 1: Retrieve, rank, deduplicate, and threshold-filter candidates
+    # (concurrently per concept/subclaim for comparative and compound questions)
     (
         selected_candidates,
         rejected_candidates,
@@ -991,6 +1236,12 @@ async def run_retrieval_test(
             f"Non-English query translated for English document retrieval: \"{translated_query}\". "
             "Original source passages, page numbers, and citations are preserved."
         )
+    elif is_non_latin and not translated_query and not retrieval_note:
+        retrieval_note = (
+            "Cross-lingual translation to English failed for this non-Latin query; "
+            "English keyword search cannot match non-Latin text directly. "
+            "Verify LLM provider configuration and retry."
+        )
 
     response_status = "retrieval_only"
     answer: str | None = None
@@ -1001,7 +1252,7 @@ async def run_retrieval_test(
 
     missing_concepts = [c.concept for c in concepts_evaluated if not c.supported]
 
-    # Step 2: Enforce combined sufficiency check before grounded generation
+    # Step 2: Enforce sufficiency checks before grounded generation
     if not selected_candidates:
         response_status = "insufficient_evidence"
         answer_status_note = (
@@ -1055,15 +1306,27 @@ async def run_retrieval_test(
             quote_query_text=retrieval_query,
             candidates=selected_candidates,
             plan=plan,
+            retrieved_concepts=concepts_evaluated if plan.is_multi_part else None,
         )
         if llm_concepts is not None:
             concepts_evaluated = llm_concepts
         rejected_candidates = [*llm_rejected, *rejected_candidates]
-        if response_status == "insufficient_evidence":
+        if response_status == "partial_evidence":
+            llm_missing = [c.concept for c in concepts_evaluated if not c.supported]
+            answer_status_note = (
+                "Partial evidence: answered only the subclaims directly supported by the retrieved passages. "
+                + (
+                    f"Unsupported subclaim(s): {', '.join(repr(c) for c in llm_missing)}."
+                    if llm_missing
+                    else "Some parts of the question lacked direct supporting evidence."
+                )
+            )
+        elif response_status == "insufficient_evidence":
             llm_missing = [c.concept for c in concepts_evaluated if not c.supported]
             if llm_missing:
+                label = "comparison" if plan.is_comparative else "compound question"
                 answer_status_note = (
-                    f"Insufficient evidence for comparison: missing supporting evidence for "
+                    f"Insufficient evidence for {label}: missing supporting evidence for "
                     f"{', '.join(repr(c) for c in llm_missing)}."
                 )
             else:
@@ -1073,6 +1336,18 @@ async def run_retrieval_test(
                 )
 
     latency_ms = int((time.perf_counter() - started) * 1000)
+
+    logger.info(
+        "Retrieval test complete: query_type=%s mode=%s status=%s candidates=%d selected=%d citations=%d latency_ms=%d translated=%r",
+        plan.query_type,
+        mode_used,
+        response_status,
+        candidate_count,
+        len(selected_candidates),
+        len(final_citations),
+        latency_ms,
+        translated_query,
+    )
 
     log_provider = answer_provider or (
         settings.effective_embedding_provider if mode_used == "vector" else "postgres-keyword"
@@ -1109,7 +1384,7 @@ async def run_retrieval_test(
         query=query_text,
         retrieval_query=translated_query,
         status=response_status,  # type: ignore[arg-type]
-        query_type="comparative" if plan.is_comparative else "single",
+        query_type=plan.query_type,
         mode_used=mode_used,
         answer=answer,
         answer_provider=answer_provider,

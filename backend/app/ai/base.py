@@ -27,6 +27,7 @@ class LLMProvider(ABC):
         user_prompt: str,
         timeout_seconds: float | None = None,
         max_output_tokens: int | None = None,
+        json_mode: bool = False,
     ) -> LLMResult:
         """Generate a grounded text response."""
 

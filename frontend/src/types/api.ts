@@ -319,7 +319,7 @@ export const REVIEW_DECISION_LABELS: Record<ReviewDecision, string> = {
 
 export type RetrievalMode = "auto" | "hybrid" | "vector" | "keyword";
 export type MatchMethod = "vector" | "keyword" | "hybrid";
-export type TestResponseStatus = "answered" | "retrieval_only" | "insufficient_evidence";
+export type TestResponseStatus = "answered" | "partial_evidence" | "retrieval_only" | "insufficient_evidence";
 
 export interface AIStatusResponse {
   llm_configured: boolean;
@@ -400,7 +400,7 @@ export interface RetrievalTestResponse {
   query: string;
   retrieval_query?: string | null;
   status: TestResponseStatus;
-  query_type?: "single" | "comparative";
+  query_type?: "single" | "comparative" | "compound";
   mode_used: string;
   answer: string | null;
   answer_provider: string | null;

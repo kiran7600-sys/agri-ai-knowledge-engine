@@ -130,6 +130,7 @@ class OpenAICompatibleLLMProvider(LLMProvider):
         user_prompt: str,
         timeout_seconds: float | None = None,
         max_output_tokens: int | None = None,
+        json_mode: bool = False,
     ) -> LLMResult:
         url = f"{self._base_url}/chat/completions"
         headers = {
@@ -146,6 +147,8 @@ class OpenAICompatibleLLMProvider(LLMProvider):
         }
         if max_output_tokens is not None:
             payload["max_tokens"] = max_output_tokens
+        if json_mode and self.provider_name == "openai":
+            payload["response_format"] = {"type": "json_object"}
         try:
             response = await _post_with_retry(
                 url=url,
@@ -261,11 +264,14 @@ class GeminiLLMProvider(LLMProvider):
         user_prompt: str,
         timeout_seconds: float | None = None,
         max_output_tokens: int | None = None,
+        json_mode: bool = False,
     ) -> LLMResult:
         url = f"{self._base_url}/models/{self.model_name}:generateContent"
         generation_config: dict[str, Any] = {"temperature": 0.1}
         if max_output_tokens is not None:
             generation_config["maxOutputTokens"] = max_output_tokens
+        if json_mode:
+            generation_config["responseMimeType"] = "application/json"
         payload = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
@@ -378,11 +384,13 @@ class AnthropicLLMProvider(LLMProvider):
         user_prompt: str,
         timeout_seconds: float | None = None,
         max_output_tokens: int | None = None,
+        json_mode: bool = False,
     ) -> LLMResult:
+        del json_mode  # Anthropic relies on system prompt JSON instruction
         url = f"{self._base_url}/v1/messages"
         payload = {
             "model": self.model_name,
-            "max_tokens": max_output_tokens or 1024,
+            "max_tokens": max_output_tokens or 2048,
             "temperature": 0.1,
             "system": system_prompt,
             "messages": [{"role": "user", "content": user_prompt}],

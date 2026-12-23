@@ -153,8 +153,9 @@ class RetrievalRepository:
         query_text: str,
         approved_only: bool,
         limit: int,
+        priority_terms: list[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """3-tier ranked lexical retrieval: strict FTS AND -> FTS OR -> fuzzy pg_trgm/ILIKE."""
+        """3-tier ranked lexical retrieval: strict FTS AND -> supplemental FTS OR -> fuzzy pg_trgm/ILIKE."""
         status_clause = (
             "k.review_status = 'approved'" if approved_only else "k.review_status <> 'rejected'"
         )
@@ -168,6 +169,8 @@ class RetrievalRepository:
 
         def add_rows(rows: list[dict[str, Any]], tier_weight: float) -> None:
             for row in rows:
+                if len(ordered_results) >= limit:
+                    break
                 rid = str(row["knowledge_record_id"])
                 if rid in results_by_id:
                     continue
@@ -175,8 +178,6 @@ class RetrievalRepository:
                 row["score"] = round(tier_weight + raw_score, 4)
                 results_by_id[rid] = row
                 ordered_results.append(row)
-                if len(ordered_results) >= limit:
-                    break
 
         tsv_expr = (
             "to_tsvector('english', COALESCE(k.title, '') || ' ' || "
@@ -205,13 +206,27 @@ class RetrievalRepository:
             )
             add_rows(list(cur.fetchall()), tier_weight=2.0)
 
-            # Tier 2: Partial-match FTS OR fallback (ONLY when Tier 1 returns 0 rows; max score < 1.2)
-            if not ordered_results and terms:
+            # Tier 2: Partial-match FTS OR fallback (also supplements Tier 1 when fewer than limit rows
+            # matched so a single passing-mention AND hit does not suppress stronger definitional chunks;
+            # max score < 1.2)
+            if len(ordered_results) < limit and terms:
                 or_query_expr = " | ".join(terms)
                 term_hit_parts = [f"({tsv_expr} @@ plainto_tsquery('english', %s))::int" for _ in terms]
                 term_hit_sql = " + ".join(term_hit_parts)
+                # Prioritize non-generic domain terms (e.g. "photosynthesis" ahead of "grapevine")
+                prio_clean = [t for t in (priority_terms or []) if t in terms]
+                if prio_clean:
+                    prio_hit_sql = " + ".join(
+                        f"({tsv_expr} @@ plainto_tsquery('english', %s))::int" for _ in prio_clean
+                    )
+                    prio_params: list[Any] = list(prio_clean)
+                else:
+                    prio_hit_sql = "0"
+                    prio_params = []
                 # Require at least 2 terms for longer natural-language questions to cut noise
                 min_hits = 2 if len(terms) >= 3 else 1
+                remaining = limit - len(ordered_results)
+                fetch_limit = min(limit + len(ordered_results), limit * 2) if ordered_results else remaining
                 cur.execute(
                     f"""
                     WITH query_data AS (
@@ -220,6 +235,7 @@ class RetrievalRepository:
                     scored AS (
                         SELECT {self._base_search_select()},
                                ({term_hit_sql}) AS matched_terms,
+                               ({prio_hit_sql}) AS priority_hits,
                                COALESCE(ts_rank_cd({tsv_expr}, q.tsq), 0.0)::float8 AS ft_rank
                         FROM public.knowledge_records k
                         JOIN public.source_documents d ON d.id = k.source_document_id
@@ -233,10 +249,10 @@ class RetrievalRepository:
                            ((matched_terms::float8 / %s::float8) * 0.5 + LEAST(ft_rank, 1.0) * 0.1) AS raw_score
                     FROM scored
                     WHERE matched_terms >= %s
-                    ORDER BY matched_terms DESC, ft_rank DESC, page_start ASC NULLS LAST
+                    ORDER BY priority_hits DESC, matched_terms DESC, ft_rank DESC, page_start ASC NULLS LAST
                     LIMIT %s
                     """,
-                    (or_query_expr, *terms, len(terms), min_hits, limit),
+                    (or_query_expr, *terms, *prio_params, len(terms), min_hits, fetch_limit),
                 )
                 add_rows(list(cur.fetchall()), tier_weight=0.6)
 

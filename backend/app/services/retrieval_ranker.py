@@ -19,12 +19,43 @@ _GENERIC_QUESTION_TERMS = {
 
 
 def _simple_stem(word: str) -> str:
-    """Lightweight prefix stemmer for lexical overlap scoring (not a replacement for Postgres FTS)."""
+    """Lightweight morphological stemmer for lexical overlap scoring (not a replacement for Postgres FTS)."""
     w = word.lower()
-    for suffix in ("ation", "ition", "ment", "ness", "ing", "ied", "ies", "ed", "es", "s"):
+    # Normalize Greek/scientific -sis / -tic variants (e.g. photosynthesis <-> photosynthetic)
+    for suffix, repl in (
+        ("etically", "e"),
+        ("etical", "e"),
+        ("etic", "e"),
+        ("esis", "e"),
+        ("izing", "iz"),
+        ("ized", "iz"),
+        ("izes", "iz"),
+        ("ize", "iz"),
+        ("osis", "o"),
+        ("otic", "o"),
+        ("ysis", "y"),
+        ("ytic", "y"),
+    ):
+        if len(w) >= len(suffix) + 2 and w.endswith(suffix):
+            return w[: -len(suffix)] + repl
+    for suffix, repl in (
+        ("ies", "y"),
+        ("ied", "y"),
+    ):
+        if len(w) > len(suffix) + 2 and w.endswith(suffix):
+            return w[: -len(suffix)] + repl
+    for suffix in ("ation", "ition", "ment", "ness", "ing", "ed", "es", "s"):
         if len(w) > len(suffix) + 3 and w.endswith(suffix):
-            return w[: -len(suffix)]
+            w = w[: -len(suffix)]
+            break
+    if len(w) > 5 and w.endswith("e"):
+        w = w[:-1]
     return w
+
+
+def extract_priority_terms(query: str) -> list[str]:
+    """Return meaningful non-generic query terms (e.g. 'photosynthesis' without 'grapevine')."""
+    return [t for t in _extract_query_terms(query) if t not in _GENERIC_QUESTION_TERMS]
 
 
 def _token_set(text: str) -> set[str]:
@@ -205,13 +236,21 @@ def rank_and_filter_candidates(
             elif specific_stems and cand.specific_coverage == 0.0 and cand.vector_score < (min_vector_score + 0.20):
                 reason = "Missing key question entity/term and semantic similarity is marginal."
 
+        is_strong_vector = (
+            cand.vector_score is not None
+            and cand.vector_score >= (min_vector_score + 0.20)
+            and (top_vec == 0 or (top_vec - cand.vector_score) <= relative_vector_gap)
+        )
+
         # 2. If exact Tier-1 keyword matches exist, drop vector-only candidates missing specific terms
-        if reason is None and has_tier1_kw and not is_exact_kw:
+        #    unless they are strong semantic matches (>= min_vector_score + 0.20 within relative gap)
+        if reason is None and has_tier1_kw and not is_exact_kw and not is_strong_vector:
             if specific_stems and cand.specific_coverage < 0.5 and (cand.vector_score or 0.0) < (top_vec - 0.02):
                 reason = "Lower relevance than exact keyword match(es); missing key question term(s)."
 
-        # 3. Relative combined score cut-off against top candidate
-        if reason is None and len(selected) >= 1 and (top_combined - cand.combined_score) > 0.22:
+        # 3. Relative combined score cut-off against top candidate (protect strong semantic matches
+        #    from being pushed out purely because a lower-cosine passing mention got a Tier-1 keyword boost)
+        if reason is None and len(selected) >= 1 and (top_combined - cand.combined_score) > 0.22 and not is_strong_vector:
             reason = f"Combined score {cand.combined_score:.3f} is well below top candidate ({top_combined:.3f})."
 
         # 4. Minimum absolute combined score floor (prevents returning junk on unrelated queries)

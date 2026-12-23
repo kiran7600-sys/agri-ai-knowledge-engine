@@ -307,7 +307,7 @@ export default function AiTestingPage() {
             >
               <option value="auto">Auto (Hybrid / Keyword)</option>
               <option value="keyword">Keyword Only</option>
-              <option value="hybrid">Hybrid (RRF)</option>
+              <option value="hybrid">Hybrid (Vector + Keyword)</option>
               <option value="vector">Vector Only</option>
             </select>
           </label>
@@ -359,12 +359,15 @@ export default function AiTestingPage() {
                   label={
                     result.status === "insufficient_evidence"
                       ? "Insufficient Evidence"
-                      : result.status === "answered"
-                        ? "Grounded Answer"
-                        : "Retrieval Only"
+                      : result.status === "partial_evidence"
+                        ? "Partial Evidence"
+                        : result.status === "answered"
+                          ? "Grounded Answer"
+                          : "Retrieval Only"
                   }
                   tone={
-                    result.status === "insufficient_evidence"
+                    result.status === "insufficient_evidence" ||
+                    result.status === "partial_evidence"
                       ? "warning"
                       : result.status === "answered"
                         ? "success"
@@ -423,7 +426,8 @@ export default function AiTestingPage() {
             {result.answer_status_note ? (
               <p
                 className={`mt-3 rounded-lg border px-4 py-3 text-xs ${
-                  result.status === "insufficient_evidence"
+                  result.status === "insufficient_evidence" ||
+                  result.status === "partial_evidence"
                     ? "border-amber-200 bg-amber-50 text-amber-900"
                     : "border-slate-200 bg-slate-50 text-slate-600"
                 }`}

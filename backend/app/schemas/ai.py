@@ -10,7 +10,7 @@ from app.models.processing import RecordType, ReviewStatus
 
 RetrievalMode = Literal["auto", "hybrid", "vector", "keyword"]
 MatchMethod = Literal["vector", "keyword", "hybrid"]
-TestResponseStatus = Literal["answered", "retrieval_only", "insufficient_evidence"]
+TestResponseStatus = Literal["answered", "partial_evidence", "retrieval_only", "insufficient_evidence"]
 
 
 class AIStatusResponse(BaseModel):
@@ -97,7 +97,7 @@ class RetrievalTestResponse(BaseModel):
     query: str
     retrieval_query: str | None = None
     status: TestResponseStatus = "answered"
-    query_type: Literal["single", "comparative"] = "single"
+    query_type: Literal["single", "comparative", "compound"] = "single"
     mode_used: str
     answer: str | None = None
     answer_provider: str | None = None
