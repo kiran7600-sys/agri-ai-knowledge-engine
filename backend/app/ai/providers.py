@@ -5,8 +5,10 @@ stage-appropriate timeouts, and bounded single retry on transient 503/connection
 """
 
 import asyncio
+import json
 import logging
 import random
+import re
 from typing import Any
 import weakref
 
@@ -339,12 +341,11 @@ class GeminiEmbeddingProvider(EmbeddingProvider):
 
     def _raise_for_embedding_error(self, response: httpx.Response) -> None:
         if response.status_code == 429:
-            logger.warning("Gemini embedding rate limit [429]: %s", response.text[:400])
+            raw_body = response.text
+            logger.warning("Gemini embedding rate limit [429]: %s", raw_body[:1000])
+            user_msg = self._format_429_message(raw_body)
             raise AppError(
-                message=(
-                    "Gemini embedding rate/quota limit reached (HTTP 429). "
-                    "Free-tier keys allow ~100 embeddings/minute; wait ~60 seconds and try again with a smaller batch."
-                ),
+                message=user_msg,
                 code="EMBEDDING_RATE_LIMITED",
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             )
@@ -359,6 +360,40 @@ class GeminiEmbeddingProvider(EmbeddingProvider):
                 code="EMBEDDING_PROVIDER_ERROR",
                 status_code=status.HTTP_502_BAD_GATEWAY,
             )
+
+    @staticmethod
+    def _format_429_message(raw_body: str) -> str:
+        """Distinguish Gemini daily free-tier quota exhaustion from 100-RPM per-minute throttling."""
+        raw_msg = ""
+        quota_ids: list[str] = []
+        quota_val = ""
+        try:
+            err_obj = (json.loads(raw_body) or {}).get("error") or {}
+            raw_msg = str(err_obj.get("message") or "")
+            for detail in err_obj.get("details") or []:
+                for v in detail.get("violations") or []:
+                    if v.get("quotaId"):
+                        quota_ids.append(str(v["quotaId"]))
+                    if not quota_val and v.get("quotaValue"):
+                        quota_val = str(v["quotaValue"])
+        except Exception:
+            raw_msg = raw_body[:400]
+
+        combined = f"{raw_msg} {' '.join(quota_ids)}".lower()
+        retry_match = re.search(r"retry in ([0-9a-z]+?)(?:\.\d+)?s\b", raw_msg, re.IGNORECASE)
+        retry_hint = f" Retry in {retry_match.group(1)}s." if retry_match else ""
+
+        if "perday" in combined or "per day" in combined:
+            limit_text = f" ({quota_val}/day)" if quota_val else ""
+            return (
+                f"Gemini free-tier daily embedding quota{limit_text} exceeded.{retry_hint} "
+                "Existing embeddings are preserved and Auto/Hybrid search will still use keyword search "
+                "for remaining chapters until the daily quota resets (midnight Pacific Time / 1:30 PM IST)."
+            )
+        return (
+            f"Gemini embedding per-minute rate limit reached (HTTP 429).{retry_hint} "
+            "Free-tier keys allow ~100 embeddings/minute; wait ~60 seconds and try again."
+        )
 
     async def _embed_single(self, text: str) -> list[float]:
         url = f"{self._base_url}/models/{self.model_name}:embedContent"
