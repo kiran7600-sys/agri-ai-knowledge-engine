@@ -16,6 +16,20 @@ _STOPWORDS = {
     "would", "about", "tell", "me", "give", "please", "explain", "describe",
 }
 _FUZZY_SIM_THRESHOLD = 0.55
+# 0 = primary instructional chapters/sections, 1 = glossary/abbreviations/outline, 2 = bibliography/references/index
+_CONTENT_TIER_SQL = r"""
+    CASE
+        WHEN COALESCE(k.title, '') ~* '\y(bibliography|references|works\s+cited|internet\s+resources|index)\y'
+          OR COALESCE(k.section_heading, '') ~* '\y(bibliography|references|works\s+cited|internet\s+resources|index)\y'
+          OR COALESCE(k.title, '') ~ ',\s*\d+([–-]\d+)?\y.*,\s*\d+'
+        THEN 2
+        WHEN COALESCE(k.title, '') ~* '\y(glossary|abbreviations|chapter\s+outline)\y'
+          OR COALESCE(k.section_heading, '') ~* '\y(glossary|abbreviations|chapter\s+outline)\y'
+          OR k.content ~* '^\s*chapter\s+outline\y'
+        THEN 1
+        ELSE 0
+    END
+"""
 
 
 def _format_pgvector(values: list[float]) -> str:
@@ -55,18 +69,25 @@ class RetrievalRepository:
             )
             row = cur.fetchone()
             indexed = int(row["total_embeddings_count"])
+            indexed_eligible = indexed
             if provider and model_name:
                 cur.execute(
                     """
-                    SELECT COUNT(*) AS cnt
-                    FROM public.knowledge_embeddings
-                    WHERE provider = %s AND model_name = %s
+                    SELECT
+                        COUNT(*) AS cnt,
+                        COUNT(DISTINCT e.knowledge_record_id) FILTER (WHERE k.review_status <> 'rejected') AS eligible_cnt
+                    FROM public.knowledge_embeddings e
+                    JOIN public.knowledge_records k ON k.id = e.knowledge_record_id
+                    WHERE e.provider = %s AND e.model_name = %s
                     """,
                     (provider, model_name),
                 )
-                indexed = int(cur.fetchone()["cnt"])
+                cnt_row = cur.fetchone()
+                indexed = int(cnt_row["cnt"])
+                indexed_eligible = int(cnt_row["eligible_cnt"])
         return {
             "indexed_embeddings_count": indexed,
+            "indexed_eligible_count": indexed_eligible,
             "approved_records_count": int(row["approved_records_count"]),
             "eligible_records_count": int(row["eligible_records_count"]),
         }
@@ -96,12 +117,46 @@ class RetrievalRepository:
                         AND e.provider = %s
                         AND e.model_name = %s
                   )
-                ORDER BY k.created_at ASC
+                ORDER BY ({_CONTENT_TIER_SQL}) ASC, k.created_at ASC, k.page_start ASC NULLS LAST
                 LIMIT %s
                 """,
                 (provider, model_name, limit),
             )
             return list(cur.fetchall())
+
+    def upsert_embeddings_batch(
+        self,
+        items: list[tuple[UUID, list[float]]],
+        *,
+        provider: str,
+        model_name: str,
+    ) -> None:
+        if not items:
+            return
+        record_ids = [item[0] for item in items]
+        insert_rows = [
+            (rid, _format_pgvector(vec), provider, model_name, len(vec))
+            for rid, vec in items
+        ]
+        with self._conn.cursor() as cur:
+            cur.execute(
+                """
+                DELETE FROM public.knowledge_embeddings
+                WHERE knowledge_record_id = ANY(%s::uuid[])
+                  AND provider = %s
+                  AND model_name = %s
+                """,
+                (record_ids, provider, model_name),
+            )
+            cur.executemany(
+                """
+                INSERT INTO public.knowledge_embeddings (
+                    knowledge_record_id, embedding, provider, model_name, dimensions
+                )
+                VALUES (%s, %s::extensions.vector, %s, %s, %s)
+                """,
+                insert_rows,
+            )
 
     def upsert_embedding(
         self,
@@ -111,26 +166,11 @@ class RetrievalRepository:
         provider: str,
         model_name: str,
     ) -> None:
-        vec_literal = _format_pgvector(embedding)
-        with self._conn.cursor() as cur:
-            cur.execute(
-                """
-                DELETE FROM public.knowledge_embeddings
-                WHERE knowledge_record_id = %s
-                  AND provider = %s
-                  AND model_name = %s
-                """,
-                (knowledge_record_id, provider, model_name),
-            )
-            cur.execute(
-                """
-                INSERT INTO public.knowledge_embeddings (
-                    knowledge_record_id, embedding, provider, model_name, dimensions
-                )
-                VALUES (%s, %s::extensions.vector, %s, %s, %s)
-                """,
-                (knowledge_record_id, vec_literal, provider, model_name, len(embedding)),
-            )
+        self.upsert_embeddings_batch(
+            [(knowledge_record_id, embedding)],
+            provider=provider,
+            model_name=model_name,
+        )
 
     def _base_search_select(self) -> str:
         return """
@@ -167,7 +207,7 @@ class RetrievalRepository:
         results_by_id: dict[str, dict[str, Any]] = {}
         ordered_results: list[dict[str, Any]] = []
 
-        def add_rows(rows: list[dict[str, Any]], tier_weight: float) -> None:
+        def add_rows(rows: list[dict[str, Any]], tier_weights: tuple[float, float, float]) -> None:
             for row in rows:
                 if len(ordered_results) >= limit:
                     break
@@ -175,7 +215,11 @@ class RetrievalRepository:
                 if rid in results_by_id:
                     continue
                 raw_score = float(row.pop("raw_score", 0.0) or 0.0)
-                row["score"] = round(tier_weight + raw_score, 4)
+                content_tier = int(row.pop("content_tier", 0) or 0)
+                weight = tier_weights[min(max(content_tier, 0), 2)]
+                # Scale back-matter raw contribution so Bibliography/Index never falsely beat primary chapters
+                adjusted_raw = raw_score if content_tier == 0 else raw_score * (0.5 if content_tier == 1 else 0.35)
+                row["score"] = round(weight + adjusted_raw, 4)
                 results_by_id[rid] = row
                 ordered_results.append(row)
 
@@ -183,32 +227,39 @@ class RetrievalRepository:
             "to_tsvector('english', COALESCE(k.title, '') || ' ' || "
             "COALESCE(k.section_heading, '') || ' ' || k.content)"
         )
+        heading_tsv_expr = (
+            "to_tsvector('english', COALESCE(k.title, '') || ' ' || COALESCE(k.section_heading, ''))"
+        )
 
         with self._conn.cursor() as cur:
-            # Tier 1: Strict stemmed AND query (always scores >= 2.0, strictly above Tier 2/3)
+            # Tier 1: Strict stemmed AND query; primary body chapters score >= 2.0,
+            # while Glossary (1.15+) and Bibliography/Index (0.35+) are pushed below body content.
             cur.execute(
                 f"""
                 WITH query_data AS (
                     SELECT plainto_tsquery('english', %s) AS tsq
                 )
                 SELECT {self._base_search_select()},
-                       LEAST(COALESCE(ts_rank_cd({tsv_expr}, q.tsq), 0.0)::float8, 0.99) AS raw_score
+                       ({_CONTENT_TIER_SQL}) AS content_tier,
+                       LEAST(
+                           COALESCE(ts_rank_cd({tsv_expr}, q.tsq), 0.0)::float8
+                           + (CASE WHEN {heading_tsv_expr} @@ q.tsq THEN 0.08 ELSE 0.0 END),
+                           0.99
+                       ) AS raw_score
                 FROM public.knowledge_records k
                 JOIN public.source_documents d ON d.id = k.source_document_id
                 CROSS JOIN query_data q
                 WHERE {status_clause}
                   AND q.tsq <> ''::tsquery
                   AND {tsv_expr} @@ q.tsq
-                ORDER BY raw_score DESC, k.page_start ASC NULLS LAST
+                ORDER BY content_tier ASC, raw_score DESC, k.page_start ASC NULLS LAST
                 LIMIT %s
                 """,
                 (cleaned or query_text, limit),
             )
-            add_rows(list(cur.fetchall()), tier_weight=2.0)
+            add_rows(list(cur.fetchall()), tier_weights=(2.0, 1.15, 0.35))
 
-            # Tier 2: Partial-match FTS OR fallback (also supplements Tier 1 when fewer than limit rows
-            # matched so a single passing-mention AND hit does not suppress stronger definitional chunks;
-            # max score < 1.2)
+            # Tier 2: Partial-match FTS OR fallback (supplements Tier 1 when fewer than limit rows matched)
             if len(ordered_results) < limit and terms:
                 or_query_expr = " | ".join(terms)
                 term_hit_parts = [f"({tsv_expr} @@ plainto_tsquery('english', %s))::int" for _ in terms]
@@ -234,8 +285,10 @@ class RetrievalRepository:
                     ),
                     scored AS (
                         SELECT {self._base_search_select()},
+                               ({_CONTENT_TIER_SQL}) AS content_tier,
                                ({term_hit_sql}) AS matched_terms,
                                ({prio_hit_sql}) AS priority_hits,
+                               (CASE WHEN {heading_tsv_expr} @@ q.tsq THEN 1 ELSE 0 END) AS heading_hit,
                                COALESCE(ts_rank_cd({tsv_expr}, q.tsq), 0.0)::float8 AS ft_rank
                         FROM public.knowledge_records k
                         JOIN public.source_documents d ON d.id = k.source_document_id
@@ -246,15 +299,16 @@ class RetrievalRepository:
                     )
                     SELECT knowledge_record_id, source_document_id, source_title, source_file_name,
                            record_type, title, section_heading, content, page_start, page_end, review_status,
-                           ((matched_terms::float8 / %s::float8) * 0.5 + LEAST(ft_rank, 1.0) * 0.1) AS raw_score
+                           content_tier,
+                           ((matched_terms::float8 / %s::float8) * 0.5 + LEAST(ft_rank, 1.0) * 0.1 + heading_hit * 0.05) AS raw_score
                     FROM scored
                     WHERE matched_terms >= %s
-                    ORDER BY priority_hits DESC, matched_terms DESC, ft_rank DESC, page_start ASC NULLS LAST
+                    ORDER BY content_tier ASC, priority_hits DESC, matched_terms DESC, heading_hit DESC, ft_rank DESC, page_start ASC NULLS LAST
                     LIMIT %s
                     """,
                     (or_query_expr, *terms, *prio_params, len(terms), min_hits, fetch_limit),
                 )
-                add_rows(list(cur.fetchall()), tier_weight=0.6)
+                add_rows(list(cur.fetchall()), tier_weights=(0.6, 0.45, 0.15))
 
             # Tier 3: Typo-tolerant pg_trgm fallback (ONLY when Tier 1 & Tier 2 return 0 rows; max score < 1.0)
             # Uses MATERIALIZED unnest so word_similarity is evaluated strictly ONCE per (row, term)
@@ -290,11 +344,12 @@ class RetrievalRepository:
                         HAVING COUNT(*) FILTER (WHERE sim >= %s) >= %s
                     )
                     SELECT {self._base_search_select()},
+                           ({_CONTENT_TIER_SQL}) AS content_tier,
                            a.avg_sim AS raw_score
                     FROM agg a
                     JOIN public.knowledge_records k ON k.id = a.id
                     JOIN public.source_documents d ON d.id = k.source_document_id
-                    ORDER BY a.fuzzy_hits DESC, a.avg_sim DESC, k.page_start ASC NULLS LAST
+                    ORDER BY content_tier ASC, a.fuzzy_hits DESC, a.avg_sim DESC, k.page_start ASC NULLS LAST
                     LIMIT %s
                     """,
                     (
@@ -306,7 +361,7 @@ class RetrievalRepository:
                         limit,
                     ),
                 )
-                add_rows(list(cur.fetchall()), tier_weight=0.0)
+                add_rows(list(cur.fetchall()), tier_weights=(0.0, 0.0, 0.0))
 
         return ordered_results[:limit]
 

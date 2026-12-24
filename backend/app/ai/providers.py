@@ -308,6 +308,9 @@ class GeminiLLMProvider(LLMProvider):
         return LLMResult(text=text.strip(), provider=self.provider_name, model=self.model_name)
 
 
+_GEMINI_BATCH_EMBED_SIZE = 100
+
+
 class GeminiEmbeddingProvider(EmbeddingProvider):
     """Google Gemini text embedding adapter."""
 
@@ -325,46 +328,98 @@ class GeminiEmbeddingProvider(EmbeddingProvider):
         self.dimensions = dimensions
         self._base_url = (base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
 
-    async def embed_texts(self, texts: list[str]) -> list[list[float]]:
-        vectors: list[list[float]] = []
+    def _build_embed_request(self, text: str) -> dict[str, Any]:
+        req: dict[str, Any] = {
+            "model": f"models/{self.model_name}",
+            "content": {"parts": [{"text": text}]},
+        }
+        if self.dimensions > 0:
+            req["outputDimensionality"] = self.dimensions
+        return req
+
+    def _raise_for_embedding_error(self, response: httpx.Response) -> None:
+        if response.status_code == 429:
+            logger.warning("Gemini embedding rate limit [429]: %s", response.text[:400])
+            raise AppError(
+                message=(
+                    "Gemini embedding rate/quota limit reached (HTTP 429). "
+                    "Free-tier keys allow ~100 embeddings/minute; wait ~60 seconds and try again with a smaller batch."
+                ),
+                code="EMBEDDING_RATE_LIMITED",
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+        if response.status_code >= 400:
+            logger.error(
+                "Gemini embedding error [%s]: %s",
+                response.status_code,
+                response.text[:400],
+            )
+            raise AppError(
+                message=f"Gemini embedding API returned HTTP {response.status_code}.",
+                code="EMBEDDING_PROVIDER_ERROR",
+                status_code=status.HTTP_502_BAD_GATEWAY,
+            )
+
+    async def _embed_single(self, text: str) -> list[float]:
         url = f"{self._base_url}/models/{self.model_name}:embedContent"
         headers = {"x-goog-api-key": self._api_key, "Content-Type": "application/json"}
-        for text in texts:
-            payload: dict[str, Any] = {
-                "model": f"models/{self.model_name}",
-                "content": {"parts": [{"text": text}]},
-            }
-            if self.dimensions > 0:
-                payload["outputDimensionality"] = self.dimensions
-            try:
-                response = await _post_with_retry(
-                    url=url,
-                    headers=headers,
-                    json_payload=payload,
-                    read_timeout=_DEFAULT_EMBED_TIMEOUT,
-                    provider_label="gemini-embeddings",
-                )
-            except httpx.HTTPError as exc:
-                logger.exception("Gemini embedding request failed: %s", exc)
-                raise AppError(
-                    message="Could not reach Gemini embedding API.",
-                    code="EMBEDDING_PROVIDER_NETWORK_ERROR",
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                ) from exc
+        try:
+            response = await _post_with_retry(
+                url=url,
+                headers=headers,
+                json_payload=self._build_embed_request(text),
+                read_timeout=_DEFAULT_EMBED_TIMEOUT,
+                provider_label="gemini-embeddings",
+            )
+        except httpx.HTTPError as exc:
+            logger.exception("Gemini embedding request failed: %s", exc)
+            raise AppError(
+                message="Could not reach Gemini embedding API.",
+                code="EMBEDDING_PROVIDER_NETWORK_ERROR",
+                status_code=status.HTTP_502_BAD_GATEWAY,
+            ) from exc
 
-            if response.status_code >= 400:
-                logger.error(
-                    "Gemini embedding error [%s]: %s",
-                    response.status_code,
-                    response.text[:400],
-                )
-                raise AppError(
-                    message=f"Gemini embedding API returned HTTP {response.status_code}.",
-                    code="EMBEDDING_PROVIDER_ERROR",
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                )
-            values = response.json().get("embedding", {}).get("values") or []
-            vectors.append([float(v) for v in values])
+        self._raise_for_embedding_error(response)
+        values = response.json().get("embedding", {}).get("values") or []
+        return [float(v) for v in values]
+
+    async def _embed_batch(self, batch_texts: list[str]) -> list[list[float]]:
+        url = f"{self._base_url}/models/{self.model_name}:batchEmbedContents"
+        headers = {"x-goog-api-key": self._api_key, "Content-Type": "application/json"}
+        payload = {"requests": [self._build_embed_request(t) for t in batch_texts]}
+        try:
+            response = await _post_with_retry(
+                url=url,
+                headers=headers,
+                json_payload=payload,
+                read_timeout=max(_DEFAULT_EMBED_TIMEOUT, 30.0),
+                max_retries=2,
+                provider_label="gemini-batch-embeddings",
+            )
+        except httpx.HTTPError as exc:
+            logger.exception("Gemini batch embedding request failed: %s", exc)
+            raise AppError(
+                message="Could not reach Gemini embedding API.",
+                code="EMBEDDING_PROVIDER_NETWORK_ERROR",
+                status_code=status.HTTP_502_BAD_GATEWAY,
+            ) from exc
+
+        self._raise_for_embedding_error(response)
+        entries = response.json().get("embeddings") or []
+        return [[float(v) for v in (item.get("values") or [])] for item in entries]
+
+    async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        if len(texts) == 1:
+            return [await self._embed_single(texts[0])]
+
+        vectors: list[list[float]] = []
+        for idx in range(0, len(texts), _GEMINI_BATCH_EMBED_SIZE):
+            batch = texts[idx : idx + _GEMINI_BATCH_EMBED_SIZE]
+            vectors.extend(await self._embed_batch(batch))
+            if idx + _GEMINI_BATCH_EMBED_SIZE < len(texts):
+                await asyncio.sleep(0.25)
         return vectors
 
 

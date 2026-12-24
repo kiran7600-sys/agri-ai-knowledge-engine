@@ -8,6 +8,15 @@ from app.repositories.retrieval_repository import _extract_query_terms
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+_BACKMATTER_STRONG_RE = re.compile(
+    r"\b(?:bibliography|references|works\s+cited|internet\s+resources|index)\b",
+    re.IGNORECASE,
+)
+_BACKMATTER_INDEX_LIST_RE = re.compile(r",\s*\d+(?:[–-]\d+)?\b.*,\s*\d+")
+_GLOSSARY_OUTLINE_RE = re.compile(
+    r"\b(?:glossary|abbreviations|chapter\s+outline)\b",
+    re.IGNORECASE,
+)
 _GENERIC_QUESTION_TERMS = {
     "importance", "important", "role", "significance", "history", "historical",
     "development", "develop", "developed", "origin", "origins", "first",
@@ -56,6 +65,25 @@ def _simple_stem(word: str) -> str:
 def extract_priority_terms(query: str) -> list[str]:
     """Return meaningful non-generic query terms (e.g. 'photosynthesis' without 'grapevine')."""
     return [t for t in _extract_query_terms(query) if t not in _GENERIC_QUESTION_TERMS]
+
+
+def classify_content_tier(row: dict[str, Any]) -> int:
+    """Classify record section priority: 0=main body, 1=glossary/outline, 2=bibliography/index."""
+    title = str(row.get("title") or "")
+    heading = str(row.get("section_heading") or "")
+    content = str(row.get("content") or "")
+    header_blob = f"{title} {heading}"
+    if (
+        _BACKMATTER_STRONG_RE.search(header_blob)
+        or _BACKMATTER_INDEX_LIST_RE.search(title)
+    ):
+        return 2
+    if (
+        _GLOSSARY_OUTLINE_RE.search(header_blob)
+        or re.match(r"^\s*chapter\s+outline\b", content, re.IGNORECASE)
+    ):
+        return 1
+    return 0
 
 
 def _token_set(text: str) -> set[str]:
@@ -163,6 +191,7 @@ def rank_and_filter_candidates(
     top_vec = max(vec_scores.values()) if vec_scores else 0.0
     max_kw = max(kw_scores.values()) if kw_scores else 0.0
     has_tier1_kw = max_kw >= 2.0
+    has_vector_candidates = bool(vec_scores)
 
     scored_candidates: list[RankedCandidate] = []
     for rid, row in merged.items():
@@ -190,19 +219,37 @@ def rank_and_filter_candidates(
         else:
             k_norm = min(0.38, k_score * 0.45)
 
+        content_tier = classify_content_tier(row)
+        is_strong_vec = (
+            v_score is not None
+            and v_score >= (min_vector_score + 0.20)
+            and (top_vec == 0 or (top_vec - v_score) <= relative_vector_gap)
+        )
+        lexical_score = 0.55 * k_norm + 0.30 * specific_cov + 0.15 * term_cov
+
         if rerank_mode == "lexical" or v_score is None:
-            combined = 0.55 * k_norm + 0.30 * specific_cov + 0.15 * term_cov
+            # In hybrid search where vector candidates exist, a keyword-only hit that missed vector
+            # top-N (or lacks an embedding) ranks cleanly behind confirmed Vector+Keyword hits.
+            combined = lexical_score * (0.90 if (has_vector_candidates and rerank_mode != "lexical") else 1.0)
         elif not q_stems:
             # Non-Latin / script-mismatched query without lexical tokens: do not halve cosine similarity
             combined = v_score
+        elif k_score is not None:
+            # Confirmed Hybrid (both Vector + Keyword matched): reward dual agreement monotonically
+            hybrid_core = 0.48 * v_score + 0.24 * k_norm + 0.20 * specific_cov + 0.08 * term_cov
+            dual_agreement_bonus = 0.10 if v_score >= min_vector_score else 0.0
+            combined = min(0.99, hybrid_core + dual_agreement_bonus)
         else:
-            # Hybrid weighted relevance combining semantic cosine similarity + lexical precision
-            combined = (
-                0.50 * v_score
-                + 0.22 * k_norm
-                + 0.20 * specific_cov
-                + 0.08 * term_cov
-            )
+            # Vector-only hit
+            combined = 0.60 * v_score + 0.28 * specific_cov + 0.12 * term_cov
+            if content_tier == 0 and is_strong_vec:
+                combined = max(combined, 0.88 * v_score + 0.12 * specific_cov)
+
+        # Prevent Bibliography/Index/Glossary chunks from crowding out main instructional chapters
+        if content_tier == 2:
+            combined *= 0.60
+        elif content_tier == 1:
+            combined *= 0.85
 
         scored_candidates.append(
             RankedCandidate(
@@ -224,7 +271,8 @@ def rank_and_filter_candidates(
     selected_token_sets: list[set[str]] = []
 
     for cand in scored_candidates:
-        is_exact_kw = cand.keyword_score is not None and cand.keyword_score >= 2.0
+        cand_tier = classify_content_tier(cand.row)
+        is_exact_kw = cand.keyword_score is not None and cand.keyword_score >= 2.0 and cand_tier == 0
         reason: str | None = None
 
         # 1. Hard minimum vector threshold when vector-only
@@ -242,15 +290,15 @@ def rank_and_filter_candidates(
             and (top_vec == 0 or (top_vec - cand.vector_score) <= relative_vector_gap)
         )
 
-        # 2. If exact Tier-1 keyword matches exist, drop vector-only candidates missing specific terms
+        # 2. If exact Tier-1 body keyword matches exist, drop vector-only candidates missing specific terms
         #    unless they are strong semantic matches (>= min_vector_score + 0.20 within relative gap)
-        if reason is None and has_tier1_kw and not is_exact_kw and not is_strong_vector:
+        if reason is None and has_tier1_kw and not is_exact_kw and not (is_strong_vector and cand_tier == 0):
             if specific_stems and cand.specific_coverage < 0.5 and (cand.vector_score or 0.0) < (top_vec - 0.02):
                 reason = "Lower relevance than exact keyword match(es); missing key question term(s)."
 
-        # 3. Relative combined score cut-off against top candidate (protect strong semantic matches
+        # 3. Relative combined score cut-off against top candidate (protect strong semantic body matches
         #    from being pushed out purely because a lower-cosine passing mention got a Tier-1 keyword boost)
-        if reason is None and len(selected) >= 1 and (top_combined - cand.combined_score) > 0.22 and not is_strong_vector:
+        if reason is None and len(selected) >= 1 and (top_combined - cand.combined_score) > 0.22 and not (is_strong_vector and cand_tier == 0):
             reason = f"Combined score {cand.combined_score:.3f} is well below top candidate ({top_combined:.3f})."
 
         # 4. Minimum absolute combined score floor (prevents returning junk on unrelated queries)

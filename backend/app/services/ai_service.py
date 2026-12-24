@@ -50,7 +50,7 @@ _EMBED_COUNT_TTL_SECONDS = 45.0
 _TRANSLATION_CACHE_TTL_SECONDS = 1800.0
 _TRANSLATION_CACHE_MAX_SIZE = 256
 _cache_lock = threading.Lock()
-_embed_count_cache: dict[tuple[str | None, str | None], tuple[float, int]] = {}
+_embed_count_cache: dict[tuple[str | None, str | None], tuple[float, dict[str, int]]] = {}
 _translation_cache: OrderedDict[str, tuple[float, str]] = OrderedDict()
 
 
@@ -59,22 +59,28 @@ def invalidate_embedding_count_cache() -> None:
         _embed_count_cache.clear()
 
 
-def _get_cached_indexed_count(settings: Settings, provider: str | None, model_name: str | None) -> int:
+def _get_cached_embedding_counts(
+    settings: Settings, provider: str | None, model_name: str | None
+) -> dict[str, int]:
     key = (provider, model_name)
     now = time.monotonic()
     with _cache_lock:
         cached = _embed_count_cache.get(key)
         if cached is not None and (now - cached[0]) < _EMBED_COUNT_TTL_SECONDS:
-            return cached[1]
+            return dict(cached[1])
     with get_db_connection(settings) as conn:
         counts = RetrievalRepository(conn).get_embedding_counts(
             provider=provider,
             model_name=model_name,
         )
-    indexed = int(counts["indexed_embeddings_count"])
+    normalized = {
+        "indexed_embeddings_count": int(counts["indexed_embeddings_count"]),
+        "indexed_eligible_count": int(counts.get("indexed_eligible_count", counts["indexed_embeddings_count"])),
+        "eligible_records_count": int(counts["eligible_records_count"]),
+    }
     with _cache_lock:
-        _embed_count_cache[key] = (time.monotonic(), indexed)
-    return indexed
+        _embed_count_cache[key] = (time.monotonic(), normalized)
+    return dict(normalized)
 
 
 def _get_cached_translation(original_query: str) -> str | None:
@@ -101,7 +107,7 @@ def _store_cached_translation(original_query: str, translated: str) -> None:
             _translation_cache.popitem(last=False)
 
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
-_BRACKET_INDEX_RE = re.compile(r"\[(\d+)\]")
+_BRACKET_INDEX_RE = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
 # Detect non-Latin scripts (Devanagari/Marathi/Hindi, Tamil, Telugu, Kannada, Malayalam, Bengali, Gujarati, etc.)
 _NON_LATIN_SCRIPT_RE = re.compile(
     r"[\u0900-\u0D7F\u0600-\u06FF\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF\u0400-\u04FF]"
@@ -294,7 +300,8 @@ _COMPOUND_SYNTHESIS_SYSTEM_PROMPT = (
     "- DO NOT translate source citations, document titles, page numbers, scientific names (e.g., Vitis vinifera L.), chemical/product names, proper nouns, or numbers.\n"
     "- Keep \"supporting_quotes\" strictly verbatim in the original excerpt language so citations remain verifiable against the source document.\n"
     "- Evaluate EACH listed subclaim independently by reading EVERY excerpt in FULL.\n"
-    "- NEVER invent, assume, or bridge missing causal or scientific relationships between excerpts; if a link or subclaim is not explicitly stated, mark that subclaim supported=false and explain what is missing in missing_note.\n"
+    "- Mark a subclaim supported=true whenever the excerpts state concrete facts directly addressing that relationship or role (e.g., stored carbohydrate reserves supporting initial shoot or root growth, phloem assimilate transport supplying sink organs for respiration/construction, or berries importing and converting sucrose), even if finer biochemical steps are omitted; report ONLY what is explicitly stated and note any unstated details.\n"
+    "- NEVER invent, assume, or bridge missing causal or scientific relationships between excerpts; if a subclaim has no direct supporting facts, mark that subclaim supported=false and explain what is missing in missing_note.\n"
     "- Set sufficient_evidence=true and partial_evidence=false ONLY when ALL listed subclaims have direct supporting excerpts.\n"
     "- If AT LEAST ONE subclaim is supported and AT LEAST ONE is unsupported, set sufficient_evidence=false, partial_evidence=true, answer ONLY the supported subclaims with inline citations, and clearly identify the unsupported parts.\n"
     "- If ZERO subclaims are supported, set sufficient_evidence=false, partial_evidence=false, answer=\"\", and cited_indices=[].\n"
@@ -436,14 +443,69 @@ def _parse_structured_llm_output(raw_text: str) -> dict[str, Any] | None:
     return None
 
 
+def _extract_bracket_indices(text: str) -> list[int]:
+    """Extract excerpt indices from [1] or comma-separated [1, 3, 6] bracket citations."""
+    indices: list[int] = []
+    for group in _BRACKET_INDEX_RE.findall(text):
+        for raw_num in group.split(","):
+            num_str = raw_num.strip()
+            if num_str.isdigit():
+                indices.append(int(num_str))
+    return indices
+
+
+def _coerce_excerpt_indices(raw_values: Any, index_map: dict[int, RankedCandidate]) -> list[int]:
+    """Normalize LLM index lists handling ints, '[1]' strings, or nested lists like [[1], [4]]."""
+    out: list[int] = []
+    seen: set[int] = set()
+
+    def _walk(item: Any) -> None:
+        if isinstance(item, (list, tuple)):
+            for sub in item:
+                _walk(sub)
+        elif isinstance(item, bool):
+            return
+        elif isinstance(item, int):
+            if item in index_map and item not in seen:
+                seen.add(item)
+                out.append(item)
+        elif isinstance(item, str):
+            cleaned = item.strip()
+            if cleaned.isdigit():
+                idx = int(cleaned)
+                if idx in index_map and idx not in seen:
+                    seen.add(idx)
+                    out.append(idx)
+            else:
+                for idx in _extract_bracket_indices(cleaned):
+                    if idx in index_map and idx not in seen:
+                        seen.add(idx)
+                        out.append(idx)
+
+    if isinstance(raw_values, (list, tuple)):
+        _walk(raw_values)
+    elif raw_values is not None:
+        _walk(raw_values)
+    return out
+
+
 def _replace_index_markers(answer: str, index_to_candidate: dict[int, RankedCandidate]) -> str:
-    """Replace inline [1] markers deterministically with [Source Title, p. X] from DB metadata."""
+    """Replace inline [1] or [1, 2] markers deterministically with [Source Title, p. X] from DB metadata."""
     def repl(match: re.Match[str]) -> str:
-        idx = int(match.group(1))
-        cand = index_to_candidate.get(idx)
-        if cand is None:
-            return ""
-        return _format_source_citation(cand.row)
+        formatted: list[str] = []
+        seen_cites: set[str] = set()
+        for raw_num in match.group(1).split(","):
+            num_str = raw_num.strip()
+            if not num_str.isdigit():
+                continue
+            cand = index_to_candidate.get(int(num_str))
+            if cand is None:
+                continue
+            cite = _format_source_citation(cand.row)
+            if cite not in seen_cites:
+                seen_cites.add(cite)
+                formatted.append(cite)
+        return " ".join(formatted)
 
     replaced = _BRACKET_INDEX_RE.sub(repl, answer)
     # Collapse duplicate adjacent identical citations (e.g. [Doc, p. 1], [Doc, p. 1])
@@ -560,14 +622,11 @@ async def index_missing_embeddings(
             )
 
     with get_db_connection(settings) as conn:
-        repo = RetrievalRepository(conn)
-        for row, vec in zip(pending, vectors):
-            repo.upsert_embedding(
-                knowledge_record_id=row["id"],
-                embedding=vec,
-                provider=provider.provider_name,
-                model_name=provider.model_name,
-            )
+        RetrievalRepository(conn).upsert_embeddings_batch(
+            [(row["id"], vec) for row, vec in zip(pending, vectors)],
+            provider=provider.provider_name,
+            model_name=provider.model_name,
+        )
 
     invalidate_embedding_count_cache()
 
@@ -636,6 +695,16 @@ async def _retrieve_for_query(
 
     emb_provider = create_embedding_provider(settings) if should_embed else None
 
+    async def _embed_query_safe() -> list[list[float]]:
+        assert emb_provider is not None
+        try:
+            return await emb_provider.embed_texts([query_text])
+        except AppError as exc:
+            if use_keyword:
+                logger.warning("Query embedding failed (%s); continuing with keyword retrieval.", exc.message)
+                return []
+            raise
+
     if use_keyword and emb_provider is not None:
         kw_task = asyncio.to_thread(
             _search_keyword_sync,
@@ -644,8 +713,7 @@ async def _retrieve_for_query(
             approved_only=approved_only,
             limit=candidate_limit,
         )
-        emb_task = emb_provider.embed_texts([query_text])
-        keyword_rows, q_vecs = await asyncio.gather(kw_task, emb_task)
+        keyword_rows, q_vecs = await asyncio.gather(kw_task, _embed_query_safe())
     elif use_keyword:
         keyword_rows = await asyncio.to_thread(
             _search_keyword_sync,
@@ -712,12 +780,15 @@ async def _retrieve_and_rank(
 
     indexed_count = 0
     if use_vector and settings.is_embedding_configured:
-        indexed_count = await asyncio.to_thread(
-            _get_cached_indexed_count,
+        emb_counts = await asyncio.to_thread(
+            _get_cached_embedding_counts,
             settings,
             settings.effective_embedding_provider,
             settings.embedding_model.strip(),
         )
+        indexed_count = emb_counts["indexed_embeddings_count"]
+        indexed_eligible = emb_counts["indexed_eligible_count"]
+        eligible_total = emb_counts["eligible_records_count"]
         if indexed_count == 0:
             retrieval_note = (
                 "0 vector embeddings are indexed for the active model. "
@@ -725,6 +796,12 @@ async def _retrieve_and_rank(
                 if payload.mode == "vector"
                 else "No vector embeddings indexed yet — skipped embedding API call and used "
                 "3-tier keyword/fuzzy search. Click 'Index Embeddings' to enable hybrid semantic search."
+            )
+        elif eligible_total > 0 and indexed_eligible < eligible_total:
+            retrieval_note = (
+                f"Partial vector coverage: {indexed_eligible}/{eligible_total} eligible records have "
+                "vector embeddings for the active model. Click 'Index Embeddings' on AI Knowledge Testing "
+                "to index remaining documents for full semantic search."
             )
     elif use_vector and not settings.is_embedding_configured and payload.mode != "keyword":
         retrieval_note = "Embedding provider not configured — using 3-tier keyword/fuzzy search."
@@ -868,6 +945,35 @@ async def _retrieve_and_rank(
     )
 
 
+def _normalize_concept_key(text: str) -> str:
+    return re.sub(r"\s+", " ", text.strip().lower()).rstrip("?.!,:;")
+
+
+def _resolve_retrieved_support(
+    llm_concept: str,
+    retrieved_support_by_name: dict[str, bool],
+) -> tuple[str, bool]:
+    """Match an LLM-returned concept label back to its canonical planned subclaim when possible."""
+    c_key = _normalize_concept_key(llm_concept)
+    if c_key in retrieved_support_by_name:
+        return c_key, retrieved_support_by_name[c_key]
+    c_tokens = {tok for tok in re.findall(r"[a-z0-9]+", c_key) if len(tok) >= 3}
+    if c_tokens and retrieved_support_by_name:
+        best_key: str | None = None
+        best_score = 0.0
+        for planned_key in retrieved_support_by_name:
+            p_tokens = {tok for tok in re.findall(r"[a-z0-9]+", planned_key) if len(tok) >= 3}
+            if not p_tokens:
+                continue
+            overlap = len(c_tokens & p_tokens) / max(len(c_tokens), len(p_tokens))
+            if overlap > best_score:
+                best_score = overlap
+                best_key = planned_key
+        if best_key is not None and best_score >= 0.70:
+            return best_key, retrieved_support_by_name[best_key]
+    return c_key, True
+
+
 def _verify_quote_in_content(quote: str | None, content: str) -> bool:
     if not quote:
         return False
@@ -918,14 +1024,14 @@ async def _generate_verified_answer(
     )
 
     retrieved_support_by_name: dict[str, bool] = {
-        c.concept.strip().lower(): c.supported for c in (retrieved_concepts or [])
+        _normalize_concept_key(c.concept): c.supported for c in (retrieved_concepts or [])
     }
 
     if plan.is_compound:
         system_prompt = _COMPOUND_SYNTHESIS_SYSTEM_PROMPT
         subclaim_lines = []
         for idx, subclaim in enumerate(plan.concepts, start=1):
-            has_ret = retrieved_support_by_name.get(subclaim.strip().lower(), True)
+            has_ret = retrieved_support_by_name.get(_normalize_concept_key(subclaim), True)
             suffix = "" if has_ret else " (NO RETRIEVED PASSAGES — mark supported=false)"
             subclaim_lines.append(f"{idx}. {subclaim}{suffix}")
         concept_block = "Subclaims to evaluate independently:\n" + "\n".join(subclaim_lines) + "\n\n"
@@ -962,7 +1068,7 @@ async def _generate_verified_answer(
             len(llm_result.text),
             llm_result.text[:300],
         )
-        cited_indices = sorted({int(m) for m in _BRACKET_INDEX_RE.findall(llm_result.text) if int(m) in index_map})
+        cited_indices = sorted({m for m in _extract_bracket_indices(llm_result.text) if m in index_map})
         if not cited_indices:
             rejected = [
                 _to_rejected_schema(
@@ -992,24 +1098,14 @@ async def _generate_verified_answer(
     else:
         sufficient = bool(parsed.get("sufficient_evidence"))
         partial_flag = bool(parsed.get("partial_evidence"))
-        raw_indices = parsed.get("cited_indices") or []
-        cited_indices = []
-        seen_idx: set[int] = set()
-        for raw_i in raw_indices:
-            try:
-                i = int(raw_i)
-            except (TypeError, ValueError):
-                continue
-            if i in index_map and i not in seen_idx:
-                seen_idx.add(i)
-                cited_indices.append(i)
+        cited_indices = _coerce_excerpt_indices(parsed.get("cited_indices"), index_map)
+        seen_idx: set[int] = set(cited_indices)
         supporting_quotes = parsed.get("supporting_quotes") if isinstance(parsed.get("supporting_quotes"), dict) else {}
         rejected_reasons = parsed.get("rejected_reasons") if isinstance(parsed.get("rejected_reasons"), dict) else {}
         raw_answer = str(parsed.get("answer") or "").strip()
         # Keep only inline bracket markers referencing valid retrieved excerpts
         if raw_answer:
-            for marker in _BRACKET_INDEX_RE.findall(raw_answer):
-                m_int = int(marker)
+            for m_int in _extract_bracket_indices(raw_answer):
                 if m_int in index_map and m_int not in seen_idx:
                     seen_idx.add(m_int)
                     cited_indices.append(m_int)
@@ -1024,18 +1120,9 @@ async def _generate_verified_answer(
                 c_name = str(entry.get("concept") or "").strip()
                 if not c_name:
                     continue
-                c_key = c_name.lower()
-                seen_concept_keys.add(c_key)
-                c_indices = []
-                for raw_ci in entry.get("supporting_indices") or []:
-                    try:
-                        ci = int(raw_ci)
-                    except (TypeError, ValueError):
-                        continue
-                    if ci in index_map and ci not in c_indices:
-                        c_indices.append(ci)
-                # Server-side guard: if retrieval found 0 passages for a subclaim, never mark it supported
-                retrieval_had_support = retrieved_support_by_name.get(c_key, True)
+                canonical_key, retrieval_had_support = _resolve_retrieved_support(c_name, retrieved_support_by_name)
+                seen_concept_keys.add(canonical_key)
+                c_indices = _coerce_excerpt_indices(entry.get("supporting_indices"), index_map)
                 is_sup = bool(entry.get("supported")) and len(c_indices) > 0 and retrieval_had_support
                 if is_sup:
                     for ci in c_indices:
@@ -1065,7 +1152,7 @@ async def _generate_verified_answer(
             # Ensure any planned subclaims omitted by the LLM appear explicitly as unsupported
             if plan.is_compound:
                 for subclaim in plan.concepts:
-                    if subclaim.strip().lower() not in seen_concept_keys:
+                    if _normalize_concept_key(subclaim) not in seen_concept_keys:
                         verified_concepts.append(
                             ConceptEvidence(
                                 concept=subclaim,
@@ -1231,17 +1318,19 @@ async def run_retrieval_test(
         concepts_evaluated,
     ) = await _retrieve_and_rank(settings, payload, plan, retrieval_query)
 
-    if translated_query and not retrieval_note:
-        retrieval_note = (
+    if translated_query:
+        trans_note = (
             f"Non-English query translated for English document retrieval: \"{translated_query}\". "
             "Original source passages, page numbers, and citations are preserved."
         )
-    elif is_non_latin and not translated_query and not retrieval_note:
-        retrieval_note = (
+        retrieval_note = f"{trans_note} {retrieval_note}" if retrieval_note else trans_note
+    elif is_non_latin and not translated_query:
+        err_note = (
             "Cross-lingual translation to English failed for this non-Latin query; "
             "English keyword search cannot match non-Latin text directly. "
             "Verify LLM provider configuration and retry."
         )
+        retrieval_note = f"{err_note} {retrieval_note}" if retrieval_note else err_note
 
     response_status = "retrieval_only"
     answer: str | None = None
