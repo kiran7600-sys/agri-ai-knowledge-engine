@@ -116,9 +116,13 @@ _NON_LATIN_SCRIPT_RE = re.compile(
 _TRANSLATE_SYSTEM_PROMPT = (
     "You are a precise agricultural search-query translator. "
     "Translate the user's question into concise, natural English suitable for searching "
-    "an English agricultural knowledge base. Preserve scientific names, crop names, proper nouns, "
-    "and numbers accurately. Return ONLY the translated English question with no quotes, "
-    "no explanation, and no markdown."
+    "an English viticulture/agricultural knowledge base. Preserve scientific names, crop names, "
+    "proper nouns, and numbers accurately. "
+    "Apply these Marathi viticulture terminology rules carefully: "
+    "- When 'अन्नद्रव्ये' refers to organic food/substances produced in leaves (e.g., पानांमध्ये तयार होणारी अन्नद्रव्ये), translate it as 'photosynthates (assimilates/carbohydrates)', NOT 'nutrients'. "
+    "- When 'अन्नद्रव्ये' refers to soil or fertilizer elements (e.g., जमिनीतील/खतांमधील अन्नद्रव्ये), translate it as 'mineral nutrients'. "
+    "- Translate 'जास्त सिंचन' as 'excessive irrigation' (water surplus), NOT 'over-irrigation'. "
+    "Return ONLY the translated English question with no quotes, no explanation, and no markdown."
 )
 
 # Explicit response-language request patterns (checked before script/language detection)
@@ -247,10 +251,11 @@ _COMPARATIVE_SYSTEM_PROMPT = (
     "Return ONLY valid JSON (no markdown fences, no extra prose) with this exact shape:\n"
     "{\n"
     '  "sufficient_evidence": true or false,\n'
+    '  "partial_evidence": true or false,\n'
     '  "concept_coverage": [\n'
-    '    {"concept": "exact concept name", "supported": true, "supporting_indices": [1], "missing_note": null}\n'
+    '    {"concept": "exact concept name", "supported": true or false, "supporting_indices": [1], "missing_note": null or "brief explanation of what is missing"}\n'
     "  ],\n"
-    '  "answer": "Structured comparison grounded ONLY in the supported facts, citing inline bracket numbers [1], [2] for every claim. Empty string if sufficient_evidence is false.",\n'
+    '  "answer": "Structured comparison grounded ONLY in the supported facts, citing inline bracket numbers [1], [2] for every claim. If one concept is unsupported, summarize ONLY the supported concept and add a brief final note clearly stating which comparison side lacked supporting evidence. Empty string ONLY if ZERO concepts are supported.",\n'
     '  "cited_indices": [1, 2],\n'
     '  "supporting_quotes": {"1": "Short verbatim quote from excerpt 1", "2": "Short verbatim quote from excerpt 2"},\n'
     '  "rejected_reasons": {"3": "Brief reason why excerpt 3 was not needed"}\n'
@@ -262,8 +267,9 @@ _COMPARATIVE_SYSTEM_PROMPT = (
     "- Keep \"supporting_quotes\" strictly verbatim in the original excerpt language so citations remain verifiable against the source document.\n"
     "- NEVER add, infer, assume, or introduce unsupported information during translation or answer generation; state ONLY facts explicitly supported by the excerpts.\n"
     "- Evaluate EACH listed concept independently by reading every excerpt in FULL.\n"
-    "- Set sufficient_evidence to true ONLY when ALL listed concepts have at least one supporting excerpt with concrete facts.\n"
-    "- If ANY concept is unsupported, set sufficient_evidence to false, explain what is missing in missing_note, set answer to \"\", and set cited_indices to [].\n"
+    "- Set sufficient_evidence=true and partial_evidence=false ONLY when ALL listed concepts have at least one supporting excerpt with concrete facts.\n"
+    "- If ONE concept is supported and another concept is unsupported, set sufficient_evidence=false, partial_evidence=true, present ONLY the supported side with inline citations, and explicitly identify the unsupported side in missing_note and in a brief final note.\n"
+    "- If ZERO concepts are supported, set sufficient_evidence=false, partial_evidence=false, explain what is missing in missing_note, set answer to \"\", and set cited_indices to [].\n"
     "- When synthesizing the comparison, contrast only facts supported by the excerpts (e.g., time period, region, purpose, scale, characteristics, practices).\n"
     "- Include ONLY excerpt indices actually used in the answer; keep quotes verbatim."
 )
@@ -1037,7 +1043,12 @@ async def _generate_verified_answer(
         concept_block = "Subclaims to evaluate independently:\n" + "\n".join(subclaim_lines) + "\n\n"
     elif plan.is_comparative:
         system_prompt = _COMPARATIVE_SYSTEM_PROMPT
-        concept_block = f"Concepts to compare: {', '.join(plan.concepts)}\n\n"
+        comp_lines = []
+        for idx, concept in enumerate(plan.concepts, start=1):
+            has_ret = retrieved_support_by_name.get(_normalize_concept_key(concept), True)
+            suffix = "" if has_ret else " (NO RETRIEVED PASSAGES — mark supported=false)"
+            comp_lines.append(f"{idx}. {concept}{suffix}")
+        concept_block = "Concepts to compare:\n" + "\n".join(comp_lines) + "\n\n"
     else:
         system_prompt = _SYSTEM_PROMPT
         concept_block = ""
@@ -1165,20 +1176,16 @@ async def _generate_verified_answer(
             if verified_concepts:
                 supported_count = sum(1 for vc in verified_concepts if vc.supported)
                 all_supported = supported_count == len(verified_concepts)
-                if plan.is_compound:
-                    if all_supported:
-                        sufficient = True
-                        is_partial = False
-                    elif supported_count > 0:
-                        sufficient = False
-                        is_partial = True
-                    else:
-                        sufficient = False
-                        is_partial = False
-                elif not all_supported:
-                    # Preserve strict all-or-nothing contract for binary comparisons
+                if all_supported:
+                    sufficient = True
+                    is_partial = False
+                elif supported_count > 0:
                     sufficient = False
-        elif plan.is_compound and partial_flag and cited_indices and answer_text:
+                    is_partial = True
+                else:
+                    sufficient = False
+                    is_partial = False
+        elif plan.is_multi_part and partial_flag and cited_indices and answer_text:
             is_partial = True
             sufficient = False
 
@@ -1348,27 +1355,13 @@ async def run_retrieval_test(
             "Insufficient evidence: no sufficiently relevant passages were found in the knowledge base "
             "for this question. No document-grounded answer was generated."
         )
-    elif plan.is_comparative and missing_concepts:
+    elif plan.is_comparative and len(missing_concepts) == len(concepts_evaluated) and concepts_evaluated:
         response_status = "insufficient_evidence"
         answer_status_note = (
             f"Insufficient evidence for comparison: missing supporting passages for "
             f"{', '.join(repr(c) for c in missing_concepts)}. "
             "No speculative comparison was generated."
         )
-        # Keep any passages from the supported concept in rejected_candidates with clear explanation
-        for cand in selected_candidates:
-            rejected_candidates.insert(
-                0,
-                _to_rejected_schema(
-                    RejectedInfo(
-                        row=cand.row,
-                        score=cand.combined_score,
-                        vector_score=cand.vector_score,
-                        keyword_score=cand.keyword_score,
-                        reason=f"Comparison incomplete: missing evidence for {', '.join(missing_concepts)}.",
-                    )
-                ),
-            )
     elif not payload.generate_answer:
         response_status = "retrieval_only"
         answer_status_note = "Retrieval-only mode selected (LLM answer generation skipped)."
@@ -1402,14 +1395,24 @@ async def run_retrieval_test(
         rejected_candidates = [*llm_rejected, *rejected_candidates]
         if response_status == "partial_evidence":
             llm_missing = [c.concept for c in concepts_evaluated if not c.supported]
-            answer_status_note = (
-                "Partial evidence: answered only the subclaims directly supported by the retrieved passages. "
-                + (
-                    f"Unsupported subclaim(s): {', '.join(repr(c) for c in llm_missing)}."
-                    if llm_missing
-                    else "Some parts of the question lacked direct supporting evidence."
+            if plan.is_comparative:
+                answer_status_note = (
+                    "Partial comparison evidence: summarized only the supported comparison side(s). "
+                    + (
+                        f"Unsupported side(s): {', '.join(repr(c) for c in llm_missing)}."
+                        if llm_missing
+                        else "One side of the comparison lacked direct supporting evidence."
+                    )
                 )
-            )
+            else:
+                answer_status_note = (
+                    "Partial evidence: answered only the subclaims directly supported by the retrieved passages. "
+                    + (
+                        f"Unsupported subclaim(s): {', '.join(repr(c) for c in llm_missing)}."
+                        if llm_missing
+                        else "Some parts of the question lacked direct supporting evidence."
+                    )
+                )
         elif response_status == "insufficient_evidence":
             llm_missing = [c.concept for c in concepts_evaluated if not c.supported]
             if llm_missing:

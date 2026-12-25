@@ -16,6 +16,59 @@ _STOPWORDS = {
     "would", "about", "tell", "me", "give", "please", "explain", "describe",
 }
 _FUZZY_SIM_THRESHOLD = 0.55
+
+# Domain-safe query-time synonym groups (used ONLY to expand retrieval tsquery; never mutates records).
+_CARBOHYDRATE_SYNONYMS = ("carbohydrate", "carbohydrates", "assimilate", "assimilates", "photosynthate", "photosynthates", "sucrose")
+_WATER_SURPLUS_PHRASE_RE = re.compile(
+    r"\b(?:excessive\s+irrigation|over[\s-]?irrigation|water\s+surplus|waterlogging|waterlogged|flooding)\b",
+    re.IGNORECASE,
+)
+_WATER_SURPLUS_EXPANSION_TERMS = ("waterlogging", "waterlogged", "flooding", "hypoxia")
+_WATER_SURPLUS_TSQUERY = "(waterlog | flooding | hypoxia | (water <-> surplus) | (excess <-> irrig))"
+
+
+def expand_query_tsquery_groups(query_text: str, terms: list[str]) -> tuple[str | None, list[str]]:
+    """Build optional synonym-expanded Tier-1/Tier-2 tsquery clauses for strictly scoped viticulture concepts."""
+    raw_lower = query_text.lower()
+    extra_or_terms: list[str] = []
+    has_carb = any(t in _CARBOHYDRATE_SYNONYMS for t in terms)
+    has_surplus = bool(_WATER_SURPLUS_PHRASE_RE.search(raw_lower))
+
+    if has_carb:
+        for syn in ("assimilates", "photosynthates", "sucrose"):
+            if syn not in terms:
+                extra_or_terms.append(syn)
+    if has_surplus:
+        for syn in _WATER_SURPLUS_EXPANSION_TERMS:
+            if syn not in terms:
+                extra_or_terms.append(syn)
+
+    if not has_carb and not has_surplus:
+        return None, []
+
+    and_parts: list[str] = []
+    skip_surplus_tokens = {"excessive", "over", "irrigation", "water", "surplus", "waterlogging", "waterlogged", "flooding"}
+    added_surplus = False
+    added_carb = False
+
+    for term in terms:
+        if has_carb and term in _CARBOHYDRATE_SYNONYMS:
+            if not added_carb:
+                and_parts.append("(carbohydrate | assimilate | photosynthate | sucrose)")
+                added_carb = True
+            continue
+        if has_surplus and term in skip_surplus_tokens:
+            if not added_surplus:
+                and_parts.append(_WATER_SURPLUS_TSQUERY)
+                added_surplus = True
+            continue
+        and_parts.append(term)
+
+    if has_surplus and not added_surplus:
+        and_parts.append(_WATER_SURPLUS_TSQUERY)
+
+    synonym_and_tsq = " & ".join(and_parts) if and_parts else None
+    return synonym_and_tsq, extra_or_terms
 # 0 = primary instructional chapters/sections, 1 = glossary/abbreviations/outline, 2 = bibliography/references/index
 _CONTENT_TIER_SQL = r"""
     CASE
@@ -232,6 +285,8 @@ class RetrievalRepository:
         )
 
         with self._conn.cursor() as cur:
+            synonym_and_tsq, extra_or_terms = expand_query_tsquery_groups(query_text, terms)
+
             # Tier 1: Strict stemmed AND query; primary body chapters score >= 2.0,
             # while Glossary (1.15+) and Bibliography/Index (0.35+) are pushed below body content.
             cur.execute(
@@ -259,13 +314,45 @@ class RetrievalRepository:
             )
             add_rows(list(cur.fetchall()), tier_weights=(2.0, 1.15, 0.35))
 
+            # Tier 1b: Domain-safe synonym AND query (e.g., carbohydrates<->assimilates/photosynthates/sucrose,
+            # excessive irrigation<->water surplus/waterlogging/flooding). Keeps strict AND requirement.
+            if synonym_and_tsq and len(ordered_results) < limit:
+                cur.execute(
+                    f"""
+                    WITH query_data AS (
+                        SELECT to_tsquery('english', %s) AS tsq
+                    )
+                    SELECT {self._base_search_select()},
+                           ({_CONTENT_TIER_SQL}) AS content_tier,
+                           LEAST(
+                               COALESCE(ts_rank_cd({tsv_expr}, q.tsq), 0.0)::float8
+                               + (CASE WHEN {heading_tsv_expr} @@ q.tsq THEN 0.08 ELSE 0.0 END),
+                               0.99
+                           ) AS raw_score
+                    FROM public.knowledge_records k
+                    JOIN public.source_documents d ON d.id = k.source_document_id
+                    CROSS JOIN query_data q
+                    WHERE {status_clause}
+                      AND q.tsq <> ''::tsquery
+                      AND {tsv_expr} @@ q.tsq
+                    ORDER BY content_tier ASC, raw_score DESC, k.page_start ASC NULLS LAST
+                    LIMIT %s
+                    """,
+                    (synonym_and_tsq, limit),
+                )
+                add_rows(list(cur.fetchall()), tier_weights=(2.0, 1.15, 0.35))
+
             # Tier 2: Partial-match FTS OR fallback (supplements Tier 1 when fewer than limit rows matched)
             if len(ordered_results) < limit and terms:
-                or_query_expr = " | ".join(terms)
-                term_hit_parts = [f"({tsv_expr} @@ plainto_tsquery('english', %s))::int" for _ in terms]
+                expanded_terms = [*terms, *extra_or_terms]
+                or_query_expr = " | ".join(expanded_terms)
+                term_hit_parts = [f"({tsv_expr} @@ plainto_tsquery('english', %s))::int" for _ in expanded_terms]
                 term_hit_sql = " + ".join(term_hit_parts)
                 # Prioritize non-generic domain terms (e.g. "photosynthesis" ahead of "grapevine")
                 prio_clean = [t for t in (priority_terms or []) if t in terms]
+                for syn in extra_or_terms:
+                    if syn not in prio_clean:
+                        prio_clean.append(syn)
                 if prio_clean:
                     prio_hit_sql = " + ".join(
                         f"({tsv_expr} @@ plainto_tsquery('english', %s))::int" for _ in prio_clean
@@ -306,7 +393,7 @@ class RetrievalRepository:
                     ORDER BY content_tier ASC, priority_hits DESC, matched_terms DESC, heading_hit DESC, ft_rank DESC, page_start ASC NULLS LAST
                     LIMIT %s
                     """,
-                    (or_query_expr, *terms, *prio_params, len(terms), min_hits, fetch_limit),
+                    (or_query_expr, *expanded_terms, *prio_params, len(expanded_terms), min_hits, fetch_limit),
                 )
                 add_rows(list(cur.fetchall()), tier_weights=(0.6, 0.45, 0.15))
 

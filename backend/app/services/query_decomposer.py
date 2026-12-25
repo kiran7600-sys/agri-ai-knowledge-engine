@@ -44,7 +44,23 @@ _TRAILING_QUALIFIER_RE = re.compile(
     re.IGNORECASE,
 )
 _LIST_OBJECT_CLAUSE_RE = re.compile(
-    r"^(how\s+(?:those|these|such|the|its|their)?\s*[a-z][a-z\s-]{1,40}?\s+(?:support|supports|affect|affects|influence|influences|regulate|regulates|control|controls|promote|promotes|drive|drives|fuel|fuels|contribute\s+to|impact|impacts|benefit|benefits)\s+)(.+)$",
+    r"^(how\s+(?:(?:does|do|can|may|will)\s+)?(?:those|these|such|the|its|their)?\s*[a-z][a-z\s-]{1,40}?\s+(?:support|supports|affect|affects|influence|influences|regulate|regulates|control|controls|promote|promotes|drive|drives|fuel|fuels|contribute\s+to|impact|impacts|benefit|benefits|reduce|reduces|increase|increases|limit|limits)\s+)(.+)$",
+    re.IGNORECASE,
+)
+_PASSIVE_LIST_CLAUSE_RE = re.compile(
+    r"^(how\s+(?:is|are|was|were)\s+(?:those|these|such|the|its|their)?\s*[a-z][a-z\s-]{1,40}?\s+(?:distributed|transported|translocated|allocated|partitioned|moved|delivered|supplied|exported)\s+(?:between|among|to|into|across)\s+)(.+)$",
+    re.IGNORECASE,
+)
+_COMPARATIVE_SHARED_ASPECT_RE = re.compile(
+    r"^(.+?)\s+(?:on|regarding|with\s+respect\s+to)\s+(.+)$",
+    re.IGNORECASE,
+)
+_COMPARATIVE_INCLUDING_RE = re.compile(
+    r"^(.+?)(?:,\s*|\s+)including\s+.+$",
+    re.IGNORECASE,
+)
+_EFFECTS_PREFIX_RE = re.compile(
+    r"^((?:the\s+)?(?:effects?|impacts?|roles?|benefits?|risks?|symptoms?)\s+(?:of|from)\s+)(.+)$",
     re.IGNORECASE,
 )
 _COMPOUND_SIGNAL_RE = re.compile(
@@ -121,6 +137,52 @@ def _dedupe_subclaims(items: list[str], limit: int = _MAX_SUBCLAIMS) -> list[str
     return out
 
 
+def _expand_list_clause(clause_body: str, shared_qualifier: str) -> list[str]:
+    """Expand active or passive multi-target clauses like 'affect A and B' or 'distributed between A, B and C'."""
+    for regex in (_PASSIVE_LIST_CLAUSE_RE, _LIST_OBJECT_CLAUSE_RE):
+        match = regex.match(clause_body)
+        if not match:
+            continue
+        prefix, target_blob = match.group(1), match.group(2)
+        items = _split_list_items(target_blob)
+        if len(items) >= 2:
+            return [_append_qualifier_if_missing(f"{prefix}{item}", shared_qualifier) for item in items]
+    return []
+
+
+def _split_comparative_concepts(left_raw: str, right_raw: str) -> tuple[str, str]:
+    """Normalize comparative concept pairs by stripping shared trailing qualifiers from concept 2."""
+    left = _clean_concept(left_raw)
+    right = _clean_concept(right_raw)
+
+    # Strip trailing ", including ..." shared elaboration clauses from concept 2
+    inc_match = _COMPARATIVE_INCLUDING_RE.match(right)
+    if inc_match:
+        right = _clean_concept(inc_match.group(1))
+
+    # Strip shared aspect clause like "on root activity, nutrient uptake, canopy growth and berry quality"
+    # so concept 2 is not overloaded with 8-12 extra tokens during keyword/vector retrieval.
+    aspect_match = _COMPARATIVE_SHARED_ASPECT_RE.match(right)
+    if aspect_match:
+        candidate_right = _clean_concept(aspect_match.group(1))
+        if len(candidate_right) >= 3:
+            right = candidate_right
+
+    # Preserve shared trailing crop context like "in grapevines" when present only on right
+    crop_match = re.search(r"(\s+in\s+(?:the\s+)?[a-z][a-z\s-]{2,25})$", right, re.IGNORECASE)
+    if crop_match:
+        crop_qual = crop_match.group(1).strip()
+        left = _append_qualifier_if_missing(left, crop_qual)
+
+    # Mirror leading frame like "effects of " onto right side if absent for symmetric retrieval
+    prefix_match = _EFFECTS_PREFIX_RE.match(left)
+    if prefix_match and not _EFFECTS_PREFIX_RE.match(right):
+        prefix = prefix_match.group(1).strip()
+        right = f"{prefix} {right}"
+
+    return left, right
+
+
 def is_likely_compound_query(query: str) -> bool:
     """Heuristic check for multi-part explanatory questions without calling an LLM."""
     raw = query.strip()
@@ -131,6 +193,12 @@ def is_likely_compound_query(query: str) -> bool:
     if len(_QUESTION_SPLIT_RE.findall(raw)) >= 1:
         return True
     if "," in raw and re.search(r"\band\b", raw, re.IGNORECASE) and len(raw.split()) >= 10:
+        return True
+    # Catch coordinated active/passive target pairs without commas, e.g. "How does X affect A and B in grapevines?"
+    stripped = _LEADING_DIRECTIVE_RE.sub("", raw.rstrip("?.!").strip()).strip()
+    q_match = _TRAILING_QUALIFIER_RE.search(stripped)
+    clause_no_qual = stripped[: q_match.start()].strip() if q_match else stripped
+    if _expand_list_clause(clause_no_qual, ""):
         return True
     return False
 
@@ -154,16 +222,11 @@ def _decompose_compound_deterministic(query: str) -> list[str]:
     # Split on explicit clause connectors like "and how", "and what", "; "
     raw_clauses = [c.strip() for c in _COMPOUND_CLAUSE_SPLIT_RE.split(stripped) if c.strip()]
     if len(raw_clauses) < 2:
-        # Check for single clause with list targets (e.g. "how X supports A, B and C in grapevines")
+        # Check for single clause with list targets (active or passive)
         clause_no_qual = stripped[: q_match.start()].strip() if q_match else stripped
-        list_match = _LIST_OBJECT_CLAUSE_RE.match(clause_no_qual)
-        if list_match:
-            prefix, target_blob = list_match.group(1), list_match.group(2)
-            items = _split_list_items(target_blob)
-            if len(items) >= 2:
-                return _dedupe_subclaims(
-                    [_append_qualifier_if_missing(f"{prefix}{item}", shared_qualifier) for item in items]
-                )
+        list_expanded = _expand_list_clause(clause_no_qual, shared_qualifier)
+        if list_expanded:
+            return _dedupe_subclaims(list_expanded)
         return []
 
     expanded: list[str] = []
@@ -172,14 +235,10 @@ def _decompose_compound_deterministic(query: str) -> list[str]:
         if idx == len(raw_clauses) - 1 and shared_qualifier and clause_body.lower().endswith(shared_qualifier.lower()):
             clause_body = clause_body[: -len(shared_qualifier)].strip()
 
-        list_match = _LIST_OBJECT_CLAUSE_RE.match(clause_body)
-        if list_match:
-            prefix, target_blob = list_match.group(1), list_match.group(2)
-            items = _split_list_items(target_blob)
-            if len(items) >= 2:
-                for item in items:
-                    expanded.append(_append_qualifier_if_missing(f"{prefix}{item}", shared_qualifier))
-                continue
+        list_expanded = _expand_list_clause(clause_body, shared_qualifier)
+        if list_expanded:
+            expanded.extend(list_expanded)
+            continue
 
         expanded.append(_append_qualifier_if_missing(clause_body, shared_qualifier))
 
@@ -194,8 +253,7 @@ def decompose_query(query: str) -> QueryPlan:
         match = pattern.search(raw)
         if not match:
             continue
-        left = _clean_concept(match.group(1))
-        right = _clean_concept(match.group(2))
+        left, right = _split_comparative_concepts(match.group(1), match.group(2))
         if len(left) >= 3 and len(right) >= 3 and left.lower() != right.lower():
             return QueryPlan(
                 is_comparative=True,
