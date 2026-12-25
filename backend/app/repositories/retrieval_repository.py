@@ -16,6 +16,9 @@ _STOPWORDS = {
     "would", "about", "tell", "me", "give", "please", "explain", "describe",
 }
 _FUZZY_SIM_THRESHOLD = 0.55
+# Exclude confirmed extraction-noise records (stored in structured_json->'quality_audit')
+# from embedding eligibility and AI retrieval while keeping suspicious & ok records intact.
+_NOT_NOISE_SQL = "COALESCE(k.structured_json->'quality_audit'->>'quality_status', 'ok') <> 'noise'"
 
 # Domain-safe query-time synonym groups (used ONLY to expand retrieval tsquery; never mutates records).
 _CARBOHYDRATE_SYNONYMS = ("carbohydrate", "carbohydrates", "assimilate", "assimilates", "photosynthate", "photosynthates", "sucrose")
@@ -113,10 +116,10 @@ class RetrievalRepository:
     def get_embedding_counts(self, *, provider: str | None, model_name: str | None) -> dict[str, int]:
         with self._conn.cursor() as cur:
             cur.execute(
-                """
+                f"""
                 SELECT
-                    (SELECT COUNT(*) FROM public.knowledge_records WHERE review_status = 'approved') AS approved_records_count,
-                    (SELECT COUNT(*) FROM public.knowledge_records WHERE review_status <> 'rejected') AS eligible_records_count,
+                    (SELECT COUNT(*) FROM public.knowledge_records k WHERE k.review_status = 'approved' AND {_NOT_NOISE_SQL}) AS approved_records_count,
+                    (SELECT COUNT(*) FROM public.knowledge_records k WHERE k.review_status <> 'rejected' AND {_NOT_NOISE_SQL}) AS eligible_records_count,
                     (SELECT COUNT(*) FROM public.knowledge_embeddings) AS total_embeddings_count
                 """
             )
@@ -125,10 +128,10 @@ class RetrievalRepository:
             indexed_eligible = indexed
             if provider and model_name:
                 cur.execute(
-                    """
+                    f"""
                     SELECT
                         COUNT(*) AS cnt,
-                        COUNT(DISTINCT e.knowledge_record_id) FILTER (WHERE k.review_status <> 'rejected') AS eligible_cnt
+                        COUNT(DISTINCT e.knowledge_record_id) FILTER (WHERE k.review_status <> 'rejected' AND {_NOT_NOISE_SQL}) AS eligible_cnt
                     FROM public.knowledge_embeddings e
                     JOIN public.knowledge_records k ON k.id = e.knowledge_record_id
                     WHERE e.provider = %s AND e.model_name = %s
@@ -154,7 +157,9 @@ class RetrievalRepository:
         limit: int,
     ) -> list[dict[str, Any]]:
         status_clause = (
-            "k.review_status = 'approved'" if approved_only else "k.review_status <> 'rejected'"
+            f"k.review_status = 'approved' AND {_NOT_NOISE_SQL}"
+            if approved_only
+            else f"k.review_status <> 'rejected' AND {_NOT_NOISE_SQL}"
         )
         with self._conn.cursor() as cur:
             cur.execute(
@@ -250,7 +255,9 @@ class RetrievalRepository:
     ) -> list[dict[str, Any]]:
         """3-tier ranked lexical retrieval: strict FTS AND -> supplemental FTS OR -> fuzzy pg_trgm/ILIKE."""
         status_clause = (
-            "k.review_status = 'approved'" if approved_only else "k.review_status <> 'rejected'"
+            f"k.review_status = 'approved' AND {_NOT_NOISE_SQL}"
+            if approved_only
+            else f"k.review_status <> 'rejected' AND {_NOT_NOISE_SQL}"
         )
         cleaned = _clean_query_text(query_text)
         terms = _extract_query_terms(query_text)
@@ -462,7 +469,9 @@ class RetrievalRepository:
         limit: int,
     ) -> list[dict[str, Any]]:
         status_clause = (
-            "k.review_status = 'approved'" if approved_only else "k.review_status <> 'rejected'"
+            f"k.review_status = 'approved' AND {_NOT_NOISE_SQL}"
+            if approved_only
+            else f"k.review_status <> 'rejected' AND {_NOT_NOISE_SQL}"
         )
         vec_literal = _format_pgvector(query_embedding)
         with self._conn.cursor() as cur:

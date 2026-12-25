@@ -1,5 +1,6 @@
 """Provenance-preserving chunker for parsed agricultural documents."""
 
+from app.pipeline.quality import classify_chunk_quality, merge_quality_audit
 from app.pipeline.types import KnowledgeRecordDraft, ParsedElement
 
 
@@ -55,11 +56,13 @@ def build_knowledge_drafts(
         combined = "\n\n".join(buffer_parts).strip()
         if combined:
             for piece in _split_long_text(combined, max_chars=max_chars, overlap_chars=overlap_chars):
+                qa = classify_chunk_quality(content=piece, record_type="chunk")
                 drafts.append(
                     KnowledgeRecordDraft(
                         record_type="chunk",
                         title=buffer_section,
                         content=piece,
+                        structured_json=merge_quality_audit(None, qa),
                         page_start=buffer_page_start,
                         page_end=buffer_page_end,
                         section_heading=buffer_section,
@@ -81,12 +84,18 @@ def build_knowledge_drafts(
 
         if el.element_type in ("table", "figure_caption"):
             flush_buffer()
+            rec_type = "table" if el.element_type == "table" else "figure_caption"
+            qa = classify_chunk_quality(
+                content=text,
+                record_type=rec_type,
+                structured_json=el.structured_json,
+            )
             drafts.append(
                 KnowledgeRecordDraft(
-                    record_type="table" if el.element_type == "table" else "figure_caption",
+                    record_type=rec_type,
                     title=el.title or buffer_section,
                     content=text,
-                    structured_json=el.structured_json,
+                    structured_json=merge_quality_audit(el.structured_json, qa),
                     page_start=el.page_start,
                     page_end=el.page_end or el.page_start,
                     section_heading=el.section_heading or buffer_section,

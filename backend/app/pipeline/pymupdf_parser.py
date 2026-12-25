@@ -23,6 +23,14 @@ _MIN_CHARS_FOR_TEXT_PAGE = 50
 _SCANNED_PAGE_RATIO_THRESHOLD = 0.60
 _BOLD_FONT_FLAG = 16
 _CAPTION_RE = re.compile(r"^(?:figure|fig\.?|table|box|plate)\s+\d+(?:\.\d+)*\b", re.IGNORECASE)
+_BARE_CAPTION_LABEL_RE = re.compile(
+    r"^(?:figure|fig\.?|table|box|plate)\s+\d+(?:\.\d+)*[a-z]?\.?$",
+    re.IGNORECASE,
+)
+_RUNNING_HEADER_RE = re.compile(
+    r"^\d{1,4}\s+(?:chapter\s+\d+|\d+(?:\.\d+){1,3})\s+[A-Z][^.!?\n]{2,90}$",
+    re.IGNORECASE,
+)
 _NUMBERED_HEADING_RE = re.compile(
     r"^(?:chapter\s+\d+|section\s+\d+|\d+(?:\.\d+){0,3}\.?)\s+[A-Z]",
     re.IGNORECASE,
@@ -290,6 +298,9 @@ def parse_pdf_with_pymupdf(file_path: Path) -> PyMuPDFParseResult:
                 logger.warning("PyMuPDF text extraction failed on page %d: %s", page_number, exc)
                 page_dict = {"blocks": []}
 
+            pending_caption_label: str | None = None
+            pending_caption_bbox: dict[str, Any] | None = None
+
             for block in page_dict.get("blocks") or []:
                 btype = block.get("type")
                 if btype == 1:
@@ -308,6 +319,36 @@ def parse_pdf_with_pymupdf(file_path: Path) -> PyMuPDFParseResult:
 
                 bbox_dict = _bbox_to_dict(bbox)
                 page_chars += len(cleaned)
+
+                # Skip pure running page headers (e.g. "35 1.3 Morphology and anatomy")
+                if _RUNNING_HEADER_RE.match(cleaned):
+                    continue
+
+                # If previous block was a bare "FIG. X.Y" label, attach the next short descriptive block as its caption
+                if pending_caption_label is not None:
+                    if len(cleaned) <= 450 and not _CAPTION_RE.match(cleaned) and not _is_heading(cleaned, font_size, mostly_bold, body_font_size):
+                        elements.append(
+                            ParsedElement(
+                                element_type="figure_caption",
+                                title=current_heading or "Figure / Table Caption",
+                                content=f"{pending_caption_label}: {cleaned}",
+                                page_start=page_number,
+                                page_end=page_number,
+                                section_heading=current_heading,
+                                bounding_box_json=pending_caption_bbox or bbox_dict,
+                            )
+                        )
+                        pending_caption_label = None
+                        pending_caption_bbox = None
+                        continue
+                    # Flush unmatched bare label so audit trail preserves it
+                    pending_caption_label = None
+                    pending_caption_bbox = None
+
+                if _BARE_CAPTION_LABEL_RE.match(cleaned):
+                    pending_caption_label = cleaned
+                    pending_caption_bbox = bbox_dict
+                    continue
 
                 if _CAPTION_RE.match(cleaned) and len(cleaned) <= 500:
                     elements.append(
